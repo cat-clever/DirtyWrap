@@ -455,7 +455,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ───────────────────────── 设备体检 ─────────────────────────
 
-    fun scanDevice() {
+    fun scanDevice(refreshRoot: Boolean = true) {
         if (!scanInProgress.compareAndSet(false, true)) return
         _state.update { it.copy(scanning = true) }
         viewModelScope.launch(Dispatchers.IO) {
@@ -484,8 +484,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 full.kernel.kmi?.let {
                     appendLog("[体检] 匹配 KMI: $it${if (k.kmiGuessed) "（启发式推断）" else ""}", LogLevel.INFO)
                 }
-                // 体检顺带刷新 root 实测状态（并发时通过 pending 补刷）
-                checkRoot(announce = false)
+                // 体检顺带刷新 root 实测状态（由 checkRoot 自动触发的补检不再回环调用）
+                if (refreshRoot) checkRoot(announce = false)
             } finally {
                 _state.update { if (it.scanning) it.copy(scanning = false) else it }
                 scanInProgress.set(false)
@@ -596,9 +596,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // 自动检测从「未获取」变为「已获取」时记一条日志（例如刚跑完 Stage 1）
                 appendLog("[Root 检测] $summary", LogLevel.SUCCESS)
             }
-            // 无 Shizuku 时通过本机 su 确认 Root 后，若设备页仍停留在本地快照，自动补一次完整体检
-            if (finalStatus.available && !_state.value.shell.ready && _state.value.device.source == "local") {
-                scanDevice()
+            // 仅在 Root 状态首次从不可用变为可用且无 Shizuku 时补一次完整体检，
+            // 且不再回环触发 checkRoot，避免 su 体检偶发失败时形成 scanDevice ↔ checkRoot 死循环。
+            if (finalStatus.available && !wasAvailable && !_state.value.shell.ready && _state.value.device.source == "local") {
+                scanDevice(refreshRoot = false)
             }
             finalStatus
         } finally {
