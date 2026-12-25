@@ -37,6 +37,7 @@ import com.dirtywrap.app.core.isProcessAlive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -50,6 +51,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
+import java.lang.reflect.InvocationTargetException
 import java.text.SimpleDateFormat
 import java.security.MessageDigest
 import java.util.Date
@@ -151,11 +153,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val logId = AtomicLong(0L)
     private val scanInProgress = AtomicBoolean(false)
     private val rootCheckInProgress = AtomicBoolean(false)
+    private val localSuConfirmed = AtomicBoolean(false)
     private val outputStreamOpened = AtomicBoolean(false)
-    private val deploymentWorking = AtomicBoolean(false)
+    private val deploymentChecking = AtomicBoolean(false)
     private val rootManagerLoading = AtomicBoolean(false)
     private val rootManagerActivating = AtomicBoolean(false)
+    private val restartingApp = AtomicBoolean(false)
     private val inputMutex = Mutex()
+    private val rootCheckMutex = Mutex()
 
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -164,6 +169,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var process: Process? = null
     @Volatile
     private var stopRequested = false
+    @Volatile
+    private var interactiveCommandSent = false
     /** 当前会话是否属于「一键提权」自动流程（full → stage1 → 打开 Root shell） */
     @Volatile
     private var oneClickFlow = false
@@ -173,6 +180,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var sessionJob: Job? = null
     private var pumpJob: Job? = null
     private var restoreJob: Job? = null
+    private var verifyJob: Job? = null
 
     private val binderReceived = Shizuku.OnBinderReceivedListener {
         viewModelScope.launch(Dispatchers.IO) {
@@ -234,9 +242,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { payloadStore.meta() }.onSuccess { meta -> _state.update { it.copy(payload = meta) } }
-        }
-        viewModelScope.launch(Dispatchers.IO) {
             val local = runCatching { DeviceInspector.localSnapshot() }.getOrDefault(DeviceInfo())
             _state.update { if (it.device.source == "shell") it else it.copy(device = local) }
             refreshShell()
@@ -254,6 +259,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         restoreJob?.cancel()
+        verifyJob?.cancel()
         runCatching { Shizuku.removeBinderReceivedListener(binderReceived) }
         runCatching { Shizuku.removeBinderDeadListener(binderDead) }
         runCatching { Shizuku.removeRequestPermissionResultListener(permissionListener) }
@@ -310,22 +316,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return sb.toString()
     }
 
-    fun consumeToast() = _state.update { it.copy(toast = null) }
-
-    // ───────────────────────── 本地部署文件管理 ─────────────────────────
-
-    private fun deploymentAllowed(): Boolean {
-        val s = _state.value
-        if (s.session.busy || s.oneClickActive) {
-            _state.update { it.copy(toast = "会话进行中，请结束后再管理部署文件") }
-            return false
-        }
-        if (!s.shell.ready) {
-            _state.update { it.copy(toast = "Shell 通道未就绪，请先连接 Shevery/Shizuku") }
-            return false
-        }
-        return true
+    fun consumeToast(message: String? = null) = _state.update {
+        if (message == null || it.toast == message) it.copy(toast = null) else it
     }
+
+    // ───────────────────────── 本地部署文件状态 ─────────────────────────
 
     private suspend fun inspectDeploymentSafely(): PayloadDeployment = try {
         if (backend.ready()) {
@@ -334,82 +329,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             PayloadDeployment(checked = false)
         }
     } catch (e: CancellationException) {
-        PayloadDeployment(checked = false, error = "操作已取消")
+        throw e
     } catch (t: Throwable) {
         PayloadDeployment(checked = true, error = "读取部署状态失败：${t.javaClass.simpleName} ${t.message ?: ""}")
     }
 
-    /** 重新检查内置二进制、应用专属日志与运行目录残留（只读） */
+    /** 重新检查内置二进制、应用专属日志与运行目录残留（只读，防并发重复执行） */
     fun refreshDeployment() {
-        if (deploymentWorking.get()) return
         if (!_state.value.shell.ready) {
             _state.update { it.copy(deployment = PayloadDeployment(checked = false)) }
             return
         }
+        if (!deploymentChecking.compareAndSet(false, true)) return
         _state.update { it.copy(deployment = it.deployment.copy(checking = true, error = null)) }
         viewModelScope.launch(Dispatchers.IO) {
-            val result = inspectDeploymentSafely()
-            if (!deploymentWorking.get()) {
-                _state.update {
-                    // 检查期间如果用户已开始恢复/删除，则丢弃这次旧结果
-                    if (it.deployment.working) it else it.copy(deployment = result.copy(checking = false))
-                }
-            }
-        }
-    }
-
-    /** 校验随 APK 安装的内置二进制（libdwroot.so），不会启动会话；不再向 /data/local/tmp 复制文件 */
-    fun restorePayload() {
-        if (!deploymentAllowed()) return
-        if (!deploymentWorking.compareAndSet(false, true)) return
-        _state.update { it.copy(deployment = it.deployment.copy(working = true, checking = false, error = null)) }
-        viewModelScope.launch(Dispatchers.IO) {
-            var toastMsg: String? = null
             try {
-                appendLog("[内置] 正在校验随 APK 安装的二进制…", LogLevel.INFO)
-                val deploy = try {
-                    payloadStore.deploy(backend, ::appendLog, force = true)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (t: Throwable) {
-                    appendLog("部署异常: ${t.javaClass.simpleName} ${t.message ?: ""}", LogLevel.ERROR)
-                    DeployResult(false, "部署异常", false)
-                }
-                toastMsg = if (deploy.ok) {
-                    "内置二进制完整可用，随 App 安装/卸载"
-                } else {
-                    appendLog("[内置] 校验失败：${deploy.message}", LogLevel.ERROR)
-                    "校验失败：${deploy.message}"
-                }
+                val result = inspectDeploymentSafely()
+                _state.update { it.copy(deployment = result.copy(checking = false)) }
             } finally {
-                val dep = inspectDeploymentSafely()
-                _state.update { it.copy(deployment = dep, toast = toastMsg ?: it.toast) }
-                deploymentWorking.set(false)
-            }
-        }
-    }
-
-    /** 清理应用专属日志目录、旧版遗留部署目录与上游运行目录（快照/bootstrap 等） */
-    fun deletePayload() {
-        if (!deploymentAllowed()) return
-        if (!deploymentWorking.compareAndSet(false, true)) return
-        _state.update { it.copy(deployment = it.deployment.copy(working = true, checking = false, error = null)) }
-        viewModelScope.launch(Dispatchers.IO) {
-            var toastMsg: String? = null
-            try {
-                val (ok, message) = try {
-                    payloadStore.deleteDeployed(backend, ::appendLog, includeRuntime = true)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (t: Throwable) {
-                    appendLog("清理异常: ${t.javaClass.simpleName} ${t.message ?: ""}", LogLevel.ERROR)
-                    false to "清理异常"
-                }
-                toastMsg = if (ok) "$message；内置二进制会随 App 卸载自动删除" else "清理失败：$message"
-            } finally {
-                val dep = inspectDeploymentSafely()
-                _state.update { it.copy(deployment = dep, toast = toastMsg ?: it.toast) }
-                deploymentWorking.set(false)
+                _state.update { if (it.deployment.checking) it.copy(deployment = it.deployment.copy(checking = false)) else it }
+                deploymentChecking.set(false)
             }
         }
     }
@@ -418,12 +357,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /**
      * 以 root 身份执行一次性命令：优先使用 App 进程直连的本机 su；
-     * 仅在本机 su 无法执行且 Shizuku/Shevery 仍然在线时，回退到原来的 shell 通道。
+     * 仅在本机 su 不可用或执行失败（非超时）且 Shizuku/Shevery 仍然在线时，回退到 shell 通道。
      */
     private suspend fun execSu(command: String, timeoutMs: Long = 15_000L): ShellResult {
-        val direct = localSu.exec(command, timeoutMs)
-        if (direct.exitCode == 0 || !_state.value.shell.ready) return direct
-        return backend.exec("exec /system/bin/su -c ${shellQuote(command)}", timeoutMs)
+        if (localSu.ready()) {
+            val direct = localSu.exec(command, timeoutMs)
+            if (direct.exitCode == 0 || direct.timedOut || !_state.value.shell.ready) return direct
+        }
+        if (_state.value.shell.ready) {
+            return backend.exec("exec /system/bin/su -c ${shellQuote(command)}", timeoutMs)
+        }
+        return localSu.exec(command, timeoutMs)
     }
 
     fun packageInstalled(pkg: String): Boolean = runCatching {
@@ -522,20 +466,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // ───────────────────────── root 检测 ─────────────────────────
 
     /**
-     * 实时检测设备当前是否已获取 root：优先让 App 进程直接执行本机 /system/bin/su，
-     * 本机 su 不可用且 shell 通道在线时再回退到 Shizuku/Shevery。
-     * 解析 su 子进程返回的 id / getenforce。只读探测，不修改系统状态。
+     * 实时检测设备当前是否已获取 root：优先让 App 进程直接执行本机 /system/bin/su（不嵌套调用 su），
+     * 本机 su 不可用且 shell 通道在线时再通过 Shizuku/Shevery 普通 sh 执行 RootInspector.SCRIPT。
+     * 只读探测，不修改系统状态。
      *
      * @param announce true = 用户手动触发，结果写入日志并弹 toast；false = 自动静默刷新
      */
     fun checkRoot(announce: Boolean = true) {
         if (!rootCheckInProgress.compareAndSet(false, true)) return
-        val wasAvailable = _state.value.root.available
-        _state.update { it.copy(root = RootStatus(checking = true, checkedAt = it.root.checkedAt)) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val result = try {
-                    execSu(RootInspector.SCRIPT, RootInspector.TIMEOUT_MS)
+                runFreshRootCheck(announce)
+            } finally {
+                rootCheckInProgress.set(false)
+            }
+        }
+    }
+
+    /**
+     * 串行化的全新 Root 实测：若有旧的检测在执行，会等旧检测结束后再发起一次全新探测，
+     * 避免一键提权收尾或恢复检测误读旧的探测结果；检测期间保留上次 Root 状态防止 UI 闪烁。
+     */
+    private suspend fun runFreshRootCheck(announce: Boolean): RootStatus = rootCheckMutex.withLock {
+        val wasAvailable = _state.value.root.available
+        _state.update { it.copy(root = it.root.copy(checking = true)) }
+        try {
+            var directResult: ShellResult? = null
+            var status: RootStatus? = null
+            val hasLocalSuFile = localSu.ready()
+            if (hasLocalSuFile) {
+                directResult = try {
+                    localSu.exec(RootInspector.DIRECT_SCRIPT, RootInspector.TIMEOUT_MS)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (t: Throwable) {
@@ -545,23 +506,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         stderr = "su 执行异常: ${t.javaClass.simpleName} ${t.message ?: ""}".trim(),
                     )
                 }
-                var status = RootInspector.parse(result)
-                if (!status.available && !_state.value.shell.ready && !localSu.ready()) {
-                    // 没有 Root 也没有运行通道：不要展示底层的 IOException，直接告诉用户怎样开始
-                    status = status.copy(detail = "未获取 Root；首次提权需连接 Shizuku / Shevery 运行通道")
+                val parsedDirect = RootInspector.parse(directResult)
+                if (parsedDirect.available) {
+                    localSuConfirmed.set(true)
+                    status = parsedDirect
+                } else {
+                    localSuConfirmed.set(false)
+                    status = parsedDirect
                 }
-                _state.update { it.copy(root = status) }
-                val summary = RootInspector.describe(status)
-                if (announce) {
-                    appendLog("[Root 检测] $summary", if (status.available) LogLevel.SUCCESS else LogLevel.WARN)
-                    _state.update { it.copy(toast = summary) }
-                } else if (status.available && !wasAvailable) {
-                    // 自动检测从「未获取」变为「已获取」时记一条日志（例如刚跑完 Stage 1）
-                    appendLog("[Root 检测] $summary", LogLevel.SUCCESS)
-                }
-            } finally {
-                rootCheckInProgress.set(false)
+            } else {
+                localSuConfirmed.set(false)
             }
+
+            if (status?.available != true && directResult?.timedOut != true && _state.value.shell.ready) {
+                val shellResult = try {
+                    backend.exec(RootInspector.SCRIPT, RootInspector.TIMEOUT_MS)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    ShellResult(
+                        exitCode = -1,
+                        stdout = "",
+                        stderr = "su 执行异常: ${t.javaClass.simpleName} ${t.message ?: ""}".trim(),
+                    )
+                }
+                status = RootInspector.parse(shellResult)
+            }
+
+            var finalStatus = status ?: RootStatus(
+                checked = true,
+                available = false,
+                detail = "未获取 Root；首次提权需连接 Shizuku / Shevery 运行通道",
+                checkedAt = System.currentTimeMillis(),
+            )
+            if (!finalStatus.available && !_state.value.shell.ready) {
+                finalStatus = finalStatus.copy(
+                    detail = if (!hasLocalSuFile) {
+                        "未获取 Root；首次提权需连接 Shizuku / Shevery 运行通道"
+                    } else {
+                        "本机 su 无权限（${finalStatus.detail ?: "被拒绝"}）；首次提权或连接需启动 Shizuku / Shevery"
+                    },
+                )
+            }
+            _state.update { it.copy(root = finalStatus) }
+            val summary = RootInspector.describe(finalStatus)
+            if (announce) {
+                appendLog("[Root 检测] $summary", if (finalStatus.available) LogLevel.SUCCESS else LogLevel.WARN)
+                _state.update { it.copy(toast = summary) }
+            } else if (finalStatus.available && !wasAvailable) {
+                // 自动检测从「未获取」变为「已获取」时记一条日志（例如刚跑完 Stage 1）
+                appendLog("[Root 检测] $summary", LogLevel.SUCCESS)
+            }
+            finalStatus
+        } finally {
+            _state.update { if (it.root.checking) it.copy(root = it.root.copy(checking = false)) else it }
         }
     }
 
@@ -572,12 +570,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(toast = "正在处理本地部署文件，请稍候") }
             return
         }
-        if (_state.value.session.busy) {
+        if (_state.value.session.busy || _state.value.oneClickActive) {
             _state.update { it.copy(toast = "已有会话正在运行，请先停止或等待完成") }
             return
         }
         val s = _state.value
-        val localRootShell = action.isSuShell && (s.root.available || localSu.ready())
+        val localRootShell = action.isSuShell && (s.root.available || localSuConfirmed.get() || localSu.ready())
         if (!s.shell.ready && !localRootShell) {
             _state.update { it.copy(toast = "Shell 通道未就绪，请先连接 Shizuku/Shevery") }
             return
@@ -619,45 +617,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 restoreCheck = RestoreDialogState(visible = true, preparing = true),
             )
         }
-        // 两项检测都会先把状态置为 checking，再在后台刷新；下面的协程等待它们完成。
-        if (s.shell.ready) {
-            refreshDeployment()
-        } else {
-            _state.update {
-                it.copy(deployment = it.deployment.copy(checked = false, checking = false, error = null))
-            }
-        }
-        checkRoot(announce = false)
         restoreJob = viewModelScope.launch(Dispatchers.IO) {
-            val deadline = System.currentTimeMillis() + 15_000L
-            while (System.currentTimeMillis() < deadline) {
-                val cur = _state.value
-                if (!cur.restoreCheck.visible) return@launch
-                val rootSettled = cur.root.checked && !cur.root.checking
-                val depSettled = !cur.shell.ready ||
-                    (cur.deployment.checked && !cur.deployment.checking)
-                if (rootSettled && depSettled) break
-                delay(150)
-            }
-            val cur = _state.value
-            if (!cur.restoreCheck.visible) return@launch
-            val rootSettled = cur.root.checked && !cur.root.checking
-            val depSettled = if (cur.shell.ready) {
-                cur.deployment.checked && !cur.deployment.checking && cur.deployment.error == null
+            val rootStatus = withTimeoutOrNull(12_000L) { runFreshRootCheck(announce = false) }
+            if (!_state.value.restoreCheck.visible) return@launch
+
+            val shellReady = _state.value.shell.ready
+            val dep: PayloadDeployment? = if (shellReady) {
+                _state.update { it.copy(deployment = it.deployment.copy(checking = true, error = null)) }
+                val inspected = withTimeoutOrNull(15_000L) { inspectDeploymentSafely() }
+                _state.update {
+                    it.copy(
+                        deployment = (inspected ?: it.deployment.copy(error = "读取运行残留超时")).copy(checking = false),
+                    )
+                }
+                inspected
             } else {
-                true
+                _state.update {
+                    it.copy(deployment = it.deployment.copy(checked = false, checking = false, error = null))
+                }
+                null
             }
-            // 无 shell 时只有本机 su 能确认 Root 才可判定；否则明确告知无法判断
-            val localSuUsable = cur.root.available || localSu.ready()
-            val uncertain = !rootSettled || !depSettled || (!cur.shell.ready && !localSuUsable)
-            val rebootNeeded = !uncertain && cur.root.available
+            if (!_state.value.restoreCheck.visible) return@launch
+
+            val rebootNeeded = rootStatus?.available == true
+            val uncertain = when {
+                rootStatus == null -> true
+                rebootNeeded -> false
+                // 未获取到 Root 且无 Shell 通道时，无法检测 /data/local/tmp/dwroot 与 uid 2000 侧 Root，
+                // 必须判为无法判断，避免误报「系统已是干净状态」。
+                !shellReady -> true
+                else -> dep == null || dep.error != null
+            }
+            val runtimePresent = !uncertain && shellReady && dep?.runtimePresent == true
             _state.update { st ->
                 if (!st.restoreCheck.visible) st else st.copy(
                     restoreCheck = st.restoreCheck.copy(
                         preparing = false,
                         uncertain = uncertain,
                         rebootNeeded = rebootNeeded,
-                        runtimePresent = !uncertain && st.shell.ready && st.deployment.runtimePresent,
+                        runtimePresent = runtimePresent,
                     ),
                 )
             }
@@ -807,6 +805,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         oneClickFlow = oneClick
         stage0FailedInSession = false
         stopRequested = false
+        interactiveCommandSent = false
         outputStreamOpened.set(false)
         _state.update {
             val keepRootProgress = action == ExploitAction.ROOT_SU
@@ -872,24 +871,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val p = try {
                 if (action.isSuShell) {
-                    // 获取 Root 后 App 进程直接执行本机 su，不再经过 Shizuku/ADB shell。
-                    try {
-                        localSu.openRootShell()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (localError: Throwable) {
-                        if (!_state.value.shell.ready) throw localError
-                        appendLog(
-                            "[su] 本机直连失败（${localError.message ?: localError.javaClass.simpleName}），回退到运行通道打开 Root shell",
-                            LogLevel.WARN,
-                        )
+                    // 已确认 App 本机 su 可用或运行通道未连接时直连本机 su；
+                    // 若已知本机 su 未授权且 Shizuku 在线，则直接走运行通道避免立刻 Permission denied。
+                    if (localSuConfirmed.get() || !_state.value.shell.ready) {
+                        try {
+                            localSu.openRootShell()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (localError: Throwable) {
+                            if (!_state.value.shell.ready) throw localError
+                            appendLog(
+                                "[su] 本机直连失败（${localError.message ?: localError.javaClass.simpleName}），回退到运行通道打开 Root shell",
+                                LogLevel.WARN,
+                            )
+                            backend.open(cmd)
+                        }
+                    } else {
                         backend.open(cmd)
                     }
                 } else {
                     backend.open(cmd)
                 }
+            } catch (e: CancellationException) {
+                if (stopRequested) {
+                    finishSession(null, null)
+                }
+                throw e
             } catch (t: Throwable) {
-                appendLog("无法启动进程: ${t.javaClass.simpleName} ${t.message ?: ""}", LogLevel.ERROR)
+                val cause = (t as? InvocationTargetException)?.targetException ?: t.cause ?: t
+                appendLog("无法启动进程: ${cause.javaClass.simpleName} ${cause.message ?: ""}".trim(), LogLevel.ERROR)
                 finishSession(null, "无法启动进程")
                 return@launch
             }
@@ -910,22 +920,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val exit = try {
                 runCatching { p.waitFor() }.getOrNull()
             } finally {
-                // 若子进程继承了 stdout/stderr 管道未关闭，readLine()/read() 会一直等 EOF；
-                // 给足 1.5s 排空残余输出，超时后主动关流并取消读协程，避免 UI 永久卡在 RUNNING。
-                val drained = withTimeoutOrNull(1500L) {
-                    readerJob.join()
-                    true
-                } ?: false
-                if (!drained) {
-                    readerJob.cancel()
-                    runCatching { p.inputStream.close() }
-                    runCatching { p.errorStream.close() }
+                // 使用 NonCancellable，确保协程取消时依然完成读协程清理、关流与 process 置空。
+                withContext(NonCancellable) {
+                    // 若子进程继承了 stdout/stderr 管道未关闭，readLine()/read() 会一直等 EOF；
+                    // 给足 1.5s 排空残余输出，超时后主动关流并取消读协程，避免 UI 永久卡在 RUNNING。
+                    val drained = withTimeoutOrNull(1500L) {
+                        readerJob.join()
+                        true
+                    } ?: false
+                    if (!drained) {
+                        readerJob.cancel()
+                        runCatching { p.inputStream.close() }
+                        runCatching { p.errorStream.close() }
+                    }
+                    if (pumpJob === readerJob) pumpJob = null
+                    if (outputStreamOpened.getAndSet(false)) {
+                        runCatching { p.outputStream.close() }
+                    }
+                    if (process === p) process = null
                 }
-                if (pumpJob === readerJob) pumpJob = null
-                if (outputStreamOpened.getAndSet(false)) {
-                    runCatching { p.outputStream.close() }
-                }
-                if (process === p) process = null
             }
             finishSession(exit, null)
         }
@@ -1092,10 +1105,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val autoFlow = oneClickFlow
         val wasRootShell = current.phase == SessionPhase.ROOT_SHELL
         val wasSuShell = action == ExploitAction.ROOT_SU && current.phase == SessionPhase.RUNNING
+        val wasInteractiveShell = action == ExploitAction.SHELL_INTERACTIVE && current.phase == SessionPhase.RUNNING
+        // 交互式 shell 正常使用过之后（或已进入 ROOT_SHELL），用户输入 exit 时可能携带上一条命令的非零退出码，
+        // 应按正常退出（STOPPED）处理，避免误报「会话失败 / 无法启动 su」。
+        val normalInteractiveExit = wasRootShell || ((wasSuShell || wasInteractiveShell) && interactiveCommandSent)
         val phase = when {
             error != null -> SessionPhase.FAILED
             stopRequested -> SessionPhase.STOPPED
-            exit == 0 && (wasRootShell || wasSuShell) -> SessionPhase.STOPPED
+            (exit == 0 && (wasRootShell || wasSuShell)) || normalInteractiveExit -> SessionPhase.STOPPED
             exit == 0 -> SessionPhase.SUCCESS
             else -> SessionPhase.FAILED
         }
@@ -1161,8 +1178,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (autoFlow && reachedStage1 && phase == SessionPhase.SUCCESS && !stopRequested) {
             appendLog("ℹ 提权步骤已执行完成，正在确认 Root 权限…", LogLevel.INFO)
             _state.update { it.copy(toast = "步骤已完成，正在确认 Root 权限…", oneClickActive = true) }
-            checkRoot(announce = false)
-            viewModelScope.launch(Dispatchers.IO) { openRootShellAfterVerify() }
+            verifyJob?.cancel()
+            verifyJob = viewModelScope.launch(Dispatchers.IO) { openRootShellAfterVerify() }
             return
         }
 
@@ -1193,36 +1210,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * 一键流程的收尾：等待 root 实测结果；确认可用则自动打开 Root shell，
+     * 一键流程的收尾：发起全新的串行化 root 实测；确认可用则自动打开 Root shell，
      * 否则给出明确提示并把整个流程标记为未完成。
      */
     private suspend fun openRootShellAfterVerify() {
         fun cancelled(): Boolean = !oneClickFlow || stopRequested
-        var root = _state.value.root
-        val deadline = System.currentTimeMillis() + 9000L
-        while (System.currentTimeMillis() < deadline) {
-            if (cancelled()) {
-                _state.update { it.copy(oneClickActive = false) }
-                return
-            }
-            root = _state.value.root
-            if (!root.checking && root.checked) break
-            delay(250)
+        if (cancelled()) {
+            _state.update { it.copy(oneClickActive = false) }
+            return
         }
-        if (!root.checked && !cancelled()) {
-            // 之前的自动检测可能被并发检查跳过，这里主动再测一次
-            checkRoot(announce = false)
-            val retryDeadline = System.currentTimeMillis() + 5000L
-            while (System.currentTimeMillis() < retryDeadline) {
-                if (cancelled()) {
-                    _state.update { it.copy(oneClickActive = false) }
-                    return
-                }
-                root = _state.value.root
-                if (!root.checking && root.checked) break
-                delay(200)
-            }
-        }
+        val root = withTimeoutOrNull(12_000L) { runFreshRootCheck(announce = false) } ?: _state.value.root
         if (cancelled()) {
             _state.update { it.copy(oneClickActive = false) }
             return
@@ -1253,6 +1250,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!_state.value.session.canInput || stopRequested) return
         if (text.isBlank()) return
         val act = _state.value.session.action
+        interactiveCommandSent = true
         appendLog(if (act == ExploitAction.FULL || act == ExploitAction.ROOT_SU) ":/ # $text" else text, LogLevel.COMMAND)
         viewModelScope.launch(Dispatchers.IO) {
             inputMutex.withLock {
@@ -1268,11 +1266,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** 停止当前会话（部署阶段直接取消；交互式先发 exit，再销毁进程） */
+    /** 停止当前会话（包括一键提权确认阶段；部署阶段直接取消；交互式先发 exit，再销毁进程） */
     fun stopSession() {
         val current = _state.value.session
-        if (!current.busy) return
+        val oneClickPending = _state.value.oneClickActive
+        if (!current.busy && !oneClickPending) return
+        if (!current.busy && oneClickPending) {
+            stopRequested = true
+            oneClickFlow = false
+            verifyJob?.cancel()
+            appendLog("■ 一键提权已停止，需要时可随时重新点「一键提权」。", LogLevel.WARN)
+            _state.update {
+                it.copy(
+                    oneClickActive = false,
+                    session = it.session.copy(phase = SessionPhase.STOPPED, finishedAt = System.currentTimeMillis()),
+                )
+            }
+            return
+        }
+        if (stopRequested) return
         stopRequested = true
+        oneClickFlow = false
+        verifyJob?.cancel()
         appendLog("正在停止会话…", LogLevel.WARN)
         val targetStartedAt = current.startedAt
         val p = process
@@ -1356,13 +1371,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     .sortedWith(compareBy<ManagedApp> { it.label.lowercase() }.thenBy { it.packageName })
                     .toList()
-                val uidToPkg = apps.associate { it.uid to it.packageName }
+                val uidToPkgs = apps.groupBy({ it.uid }, { it.packageName })
                 val grants = KsuNative.allowList() ?: emptySet()
                 val denies = KsuNative.denyList() ?: emptySet()
-                val hidden = denies.mapNotNull { uid ->
-                    val pkg = uidToPkg[uid] ?: return@mapNotNull null
-                    val prof = KsuNative.getAppProfile(pkg, uid) ?: return@mapNotNull null
-                    uid.takeIf { !prof.allowSu && prof.hidden }
+                val hidden = denies.filter { uid ->
+                    val pkgs = uidToPkgs[uid] ?: return@filter false
+                    pkgs.any { pkg ->
+                        val prof = KsuNative.getAppProfile(pkg, uid)
+                        prof != null && prof.exists && !prof.allowSu && prof.hidden
+                    }
                 }.toSet()
                 val feats = KsuFeatureIds.STEALTH_IDS.mapNotNull { id ->
                     KsuNative.getFeature(id)?.takeIf { it.supported }?.let { id to it }
@@ -1462,10 +1479,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** 重启一次应用进程，让内核在 setresuid 时安装 ksu_driver fd；重启后留在 Root 管理页 */
     fun restartAppForKsu() {
+        if (!restartingApp.compareAndSet(false, true)) return
         val app = getApplication<Application>()
-        prefs.edit().putString(KEY_TAB, "MANAGE").apply()
         appendLog("↻ 正在重启应用以加载 Root 管理接口…", LogLevel.INFO)
         viewModelScope.launch(Dispatchers.IO) {
+            // 同步落盘，避免 Process.killProcess 时异步 apply() 尚未写入磁盘
+            prefs.edit().putString(KEY_TAB, "MANAGE").commit()
             // Android 12+ 会拦截后台 PendingIntent 启动 Activity（BAL_BLOCK），所以不能用 AlarmManager 拉起自己。
             // 改由本机 su 起一个 setsid 脱离会话的延迟子进程：本进程退出约 1.8 秒后执行 am start 重新打开应用。
             // setsid 让子进程不随 App / su 退出而被回收；本机 su 失败且 Shizuku 在线时由 execSu 回退。
@@ -1473,6 +1492,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val relaunch = "setsid sh -c 'sleep 1.8; am start -n $pkg/.MainActivity >/dev/null 2>&1' </dev/null >/dev/null 2>&1 &"
             val scheduled = runCatching { execSu(relaunch, 5_000L).exitCode == 0 }.getOrDefault(false)
             if (!scheduled) {
+                restartingApp.set(false)
                 appendLog("⚠ 自动重启调度失败，请手动重新打开应用", LogLevel.WARN)
                 _state.update { it.copy(toast = "请手动重新打开应用以激活 Root 管理") }
                 return@launch

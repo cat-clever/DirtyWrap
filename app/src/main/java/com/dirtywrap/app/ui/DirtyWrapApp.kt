@@ -46,6 +46,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.SnackbarData
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
@@ -59,6 +60,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -78,6 +80,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dirtywrap.app.core.ExploitAction
 import com.dirtywrap.app.core.RestoreDialogState
@@ -92,7 +95,10 @@ import com.dirtywrap.app.ui.screens.MoreScreen
 import com.dirtywrap.app.ui.screens.RootManagerScreen
 import com.dirtywrap.app.ui.theme.LocalStatusColors
 import com.dirtywrap.app.vm.MainViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Locale
 
 private enum class DwTab(val label: String, val icon: ImageVector) {
@@ -269,7 +275,11 @@ private fun RestoreSheet(
     onRunRestore: () -> Unit,
     onReboot: () -> Unit,
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val isRebooting by rememberUpdatedState(check.rebooting)
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { target -> !isRebooting || target != SheetValue.Hidden },
+    )
     val scope = rememberCoroutineScope()
     val status = LocalStatusColors.current
     val scheme = MaterialTheme.colorScheme
@@ -735,7 +745,7 @@ fun DirtyWrapApp(vm: MainViewModel) {
         val msg = state.toast
         if (msg != null) {
             snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short)
-            vm.consumeToast()
+            vm.consumeToast(msg)
         }
     }
 
@@ -757,13 +767,30 @@ fun DirtyWrapApp(vm: MainViewModel) {
 
     fun shareLogs() {
         val text = vm.logsAsText()
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "DirtyWrap 会话日志")
-            putExtra(Intent.EXTRA_TEXT, text)
+        scope.launch {
+            val fileUri = withContext(Dispatchers.IO) {
+                runCatching {
+                    val dir = File(context.cacheDir, "shared_logs").apply { mkdirs() }
+                    val file = File(dir, "dirtywrap-logs.txt")
+                    file.writeText(text)
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                }.getOrNull()
+            }
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "DirtyWrap 会话日志")
+                if (fileUri != null) {
+                    putExtra(Intent.EXTRA_STREAM, fileUri)
+                    clipData = ClipData.newRawUri("DirtyWrap Logs", fileUri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } else {
+                    // 回退路径截断超长文本，避免 Binder TransactionTooLargeException
+                    putExtra(Intent.EXTRA_TEXT, text.takeLast(128_000))
+                }
+            }
+            runCatching { context.startActivity(Intent.createChooser(intent, "分享日志")) }
+                .onFailure { snackbarHostState.showSnackbar("没有可用的分享目标", duration = SnackbarDuration.Short) }
         }
-        runCatching { context.startActivity(Intent.createChooser(intent, "分享日志")) }
-            .onFailure { scope.launch { snackbarHostState.showSnackbar("没有可用的分享目标", duration = SnackbarDuration.Short) } }
     }
 
     fun openUrl(url: String) {
@@ -815,6 +842,7 @@ fun DirtyWrapApp(vm: MainViewModel) {
                 DwTab.MANAGE -> RootManagerScreen(
                     state = state,
                     onRefresh = { vm.refreshRootManager() },
+                    onCheckRoot = { vm.checkRoot() },
                     onActivate = { vm.activateRootManager() },
                     onRestartApp = { vm.restartAppForKsu() },
                     onToggleGrant = { vm.toggleRootGrant(it) },
@@ -902,10 +930,11 @@ private fun DwSnackbar(data: SnackbarData) {
     val status = LocalStatusColors.current
     val colors = MaterialTheme.colorScheme
     val errorWords = listOf("失败", "异常", "错误", "无法", "不可用", "不支持", "拒绝", "断开", "超时", "不足", "未就绪", "未通过", "未完成")
-    val okWords = listOf("成功", "已复制", "已重启", "已连接", "已获取", "完成", "就绪", "已校验", "已部署", "已删除", "已恢复", "已保存", "已释放")
-    val warnWords = listOf("请", "需要", "先", "正在", "稍候", "建议", "注意", "只能", "取消", "未")
+    val okWords = listOf("成功", "已复制", "已重启", "已连接", "已获取", "完成", "就绪", "已校验", "已部署", "已删除", "已恢复", "已保存", "已释放", "已开启", "已关闭", "已隐藏", "已清理", "已注册")
+    val warnWords = listOf("请", "需要", "先", "稍候", "建议", "注意", "只能", "取消", "未")
     val (label, accent, icon) = when {
         errorWords.any { message.contains(it) } -> Triple("操作未完成", status.error, Icons.Rounded.ErrorOutline)
+        message.contains("正在") && !message.contains("成功") -> Triple("处理中", status.info, Icons.Rounded.Info)
         okWords.any { message.contains(it) } -> Triple("操作成功", status.ok, Icons.Rounded.CheckCircle)
         warnWords.any { message.contains(it) } -> Triple("请注意", status.warn, Icons.Rounded.WarningAmber)
         else -> Triple("提示", status.info, Icons.Rounded.Info)

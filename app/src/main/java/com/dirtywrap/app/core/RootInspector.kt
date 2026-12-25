@@ -19,7 +19,7 @@ object RootInspector {
     private val CONTEXT_REGEX = Regex("""context=([^\s]+)""")
 
     /**
-     * 输出协议：
+     * 通过普通 shell（如 Shizuku uid 2000）探测系统 su 时的输出协议：
      *   @@RC=<su 退出码>
      *   @@OUT=<su 输出的每一行>
      * 使用单引号包裹给 su 的输入，避免外层 shell 展开。
@@ -29,6 +29,15 @@ out=${'$'}(printf 'id; getenforce; exit\n' | $SU_PATH 2>&1)
 rc=${'$'}?
 echo "$RC_PREFIX${'$'}rc"
 printf '%s\n' "${'$'}out" | sed 's/^/$OUT_PREFIX/'
+true
+""".trimIndent()
+
+    /**
+     * 已通过 `/system/bin/su -c` 直接启动为 root 时执行，不再二次嵌套调用 su。
+     */
+    val DIRECT_SCRIPT: String = """
+echo "${RC_PREFIX}0"
+{ id; getenforce; } 2>&1 | sed 's/^/$OUT_PREFIX/'
 true
 """.trimIndent()
 

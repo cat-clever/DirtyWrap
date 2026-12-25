@@ -7,3 +7,8 @@
 }
 -dontwarn rikka.shizuku.**
 -dontwarn moe.shizuku.**
+
+# libdwksu.so 通过 JNI 符号名直接绑定 com.dirtywrap.app.core.KsuNative
+-keep class com.dirtywrap.app.core.KsuNative {
+    native <methods>;
+}

@@ -247,11 +247,15 @@ fun ConsoleScreen(
                     StatusPill(text = sessionLabel(state), color = sColor)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (session.busy) RoundIconButton(Icons.Rounded.Stop, if (isRootSession(state)) "关闭 Root 会话" else "停止会话", status.error, onClick = onStop)
+                    if (session.busy || state.oneClickActive) {
+                        RoundIconButton(Icons.Rounded.Stop, if (isRootSession(state)) "关闭 Root 会话" else "停止会话", status.error, onClick = onStop)
+                    }
                     RoundIconButton(Icons.Rounded.ContentCopy, "复制日志", MaterialTheme.colorScheme.onSurfaceVariant, enabled = logs.isNotEmpty(), onClick = onCopy)
                     RoundIconButton(Icons.Rounded.Share, "分享日志", MaterialTheme.colorScheme.onSurfaceVariant, enabled = logs.isNotEmpty(), onClick = onShare)
                     // 会话进行中不提供清空，避免误触丢失排障日志；也把标题行空间留给状态胶囊。
-                    if (!session.busy) RoundIconButton(Icons.Rounded.DeleteSweep, "清空日志", MaterialTheme.colorScheme.onSurfaceVariant, onClick = onClear)
+                    if (!session.busy && !state.oneClickActive) {
+                        RoundIconButton(Icons.Rounded.DeleteSweep, "清空日志", MaterialTheme.colorScheme.onSurfaceVariant, onClick = onClear)
+                    }
                 }
             }
             Spacer(Modifier.height(4.dp))
@@ -299,7 +303,7 @@ fun ConsoleScreen(
                 Box(Modifier.size(8.dp).clip(CircleShape).background(Mint.copy(alpha = 0.8f)))
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    "dirtywrap@${state.device.model.take(18)}: /data/local/tmp/dwroot_app",
+                    "dirtywrap@${state.device.model.take(18)}: ${if (state.root.available) "root" else "shell"}",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 10.5.sp,
                     color = Color(0xFF7E968A),

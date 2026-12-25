@@ -297,7 +297,7 @@ fun DeviceScreen(
         item {
             RootStatusCard(
                 root = state.root,
-                channelReady = state.shell.ready,
+                channelReady = state.shell.ready || state.root.available,
                 onCheck = onCheckRoot,
             )
         }

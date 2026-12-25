@@ -104,7 +104,11 @@ suspend fun ShellBackend.exec(command: String, timeoutMs: Long = 15_000L): Shell
             return@withContext ShellResult(-1, "", cause.message ?: cause.javaClass.simpleName)
         }
         val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) runCatching { process.destroy() }
+            if (cause != null) {
+                runCatching { process.destroy() }
+                runCatching { process.inputStream.close() }
+                runCatching { process.errorStream.close() }
+            }
         }
         val out = StringBuffer()
         val err = StringBuffer()
@@ -143,6 +147,8 @@ suspend fun ShellBackend.exec(command: String, timeoutMs: Long = 15_000L): Shell
             if (!finished) {
                 runCatching { process.destroy() }
                 if (process.isProcessAlive()) runCatching { process.destroyForcibly() }
+                runCatching { process.inputStream.close() }
+                runCatching { process.errorStream.close() }
             }
             runCatching { outReader.join(800) }
             runCatching { errReader.join(800) }
@@ -160,5 +166,7 @@ suspend fun ShellBackend.exec(command: String, timeoutMs: Long = 15_000L): Shell
             if (process.isProcessAlive()) {
                 runCatching { process.destroy() }
             }
+            runCatching { process.inputStream.close() }
+            runCatching { process.errorStream.close() }
         }
     }

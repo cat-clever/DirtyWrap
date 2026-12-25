@@ -84,15 +84,12 @@ private data class FeatureMeta(
 )
 
 @Composable
-private fun featureMetas(): List<FeatureMeta> {
-    val status = LocalStatusColors.current
-    return listOf(
-        FeatureMeta(KsuFeatureIds.KERNEL_UMOUNT, "隐藏模块挂载", "对隐藏应用卸载 KernelSU / 模块挂载", Icons.Rounded.Layers),
-        FeatureMeta(KsuFeatureIds.MOUNT_HIDE, "隐藏挂载点", "过滤 /proc/mounts 中带 KSU 标记的挂载", Icons.Rounded.VisibilityOff),
-        FeatureMeta(KsuFeatureIds.SELINUX_HIDE, "隐藏 SELinux 修改", "伪装 SELinux 状态与策略读取痕迹", Icons.Rounded.Policy),
-        FeatureMeta(KsuFeatureIds.AVC_SPOOF, "伪装 AVC 日志", "对检测应用伪造 SELinux 拒绝记录", Icons.Rounded.BugReport),
-    )
-}
+private fun featureMetas(): List<FeatureMeta> = listOf(
+    FeatureMeta(KsuFeatureIds.KERNEL_UMOUNT, "隐藏模块挂载", "对隐藏应用卸载 KernelSU / 模块挂载", Icons.Rounded.Layers),
+    FeatureMeta(KsuFeatureIds.MOUNT_HIDE, "隐藏挂载点", "过滤 /proc/mounts 中带 KSU 标记的挂载", Icons.Rounded.VisibilityOff),
+    FeatureMeta(KsuFeatureIds.SELINUX_HIDE, "隐藏 SELinux 修改", "伪装 SELinux 状态与策略读取痕迹", Icons.Rounded.Policy),
+    FeatureMeta(KsuFeatureIds.AVC_SPOOF, "伪装 AVC 日志", "对检测应用伪造 SELinux 拒绝记录", Icons.Rounded.BugReport),
+)
 
 @Composable
 private fun switchColors() = SwitchDefaults.colors(
@@ -228,7 +225,11 @@ private fun AppCard(
     val shape = RoundedCornerShape(24.dp)
     Column(
         Modifier.fillMaxWidth().clip(shape).background(scheme.surface)
-            .border(1.dp, accent.copy(alpha = if (granted || hidden) 0.42f else 0.55f), shape)
+            .border(
+                1.dp,
+                if (granted || hidden) accent.copy(alpha = 0.42f) else scheme.outlineVariant.copy(alpha = 0.7f),
+                shape,
+            )
             .padding(14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -328,6 +329,7 @@ private fun FilterPill(label: String, count: Int, selected: Boolean, onClick: ()
 fun RootManagerScreen(
     state: UiState,
     onRefresh: () -> Unit,
+    onCheckRoot: () -> Unit,
     onActivate: () -> Unit,
     onRestartApp: () -> Unit,
     onToggleGrant: (ManagedApp) -> Unit,
@@ -423,7 +425,13 @@ fun RootManagerScreen(
                         Spacer(Modifier.height(16.dp))
                         PillButton("回首页一键提权", onGoHome, actions, icon = Icons.Rounded.Bolt)
                         Spacer(Modifier.height(8.dp))
-                        GhostButton("重新检测 Root 状态", onRefresh, actions, icon = Icons.Rounded.Refresh)
+                        GhostButton(
+                            text = if (root.checking) "正在检测 Root…" else "重新检测 Root 状态",
+                            onClick = onCheckRoot,
+                            modifier = actions,
+                            icon = Icons.Rounded.Refresh,
+                            enabled = !root.checking,
+                        )
                     }
                 }
             } else if (rm.needRestart) {
@@ -445,12 +453,28 @@ fun RootManagerScreen(
                             style = MaterialTheme.typography.bodyMedium,
                             color = scheme.onSurfaceVariant,
                         )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "若重启应用后仍停留在此页（例如设备重启后配置失效），可点击下方「重新注册管理器」再试。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = scheme.onSurfaceVariant.copy(alpha = 0.85f),
+                        )
                         if (rm.error != null) {
                             Spacer(Modifier.height(10.dp))
                             Text("上次错误：${rm.error}", style = MaterialTheme.typography.bodySmall, color = status.error)
                         }
                         Spacer(Modifier.height(16.dp))
-                        PillButton("重启应用并激活", onRestartApp, actions, icon = Icons.Rounded.RestartAlt)
+                        if (rm.initializing) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.5.dp, color = scheme.primary)
+                                Spacer(Modifier.width(12.dp))
+                                Text("正在重新注册 Root 管理器…", style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+                            }
+                        } else {
+                            PillButton("重启应用并激活", onRestartApp, actions, icon = Icons.Rounded.RestartAlt)
+                            Spacer(Modifier.height(8.dp))
+                            GhostButton("重新注册管理器", onActivate, actions, icon = Icons.Rounded.Security)
+                        }
                     }
                 }
             } else {

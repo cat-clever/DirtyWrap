@@ -66,9 +66,12 @@ class PayloadStore(private val appContext: Context) {
     /** 内置二进制的元信息（大小 + SHA-256），来源是 APK 安装时释放到 nativeLibraryDir 的文件 */
     fun meta(): PayloadMeta {
         cachedMeta?.let { return it }
-        val file = File(binPath)
-        check(file.isFile) { "内置二进制缺失：$binPath" }
-        return sha256Of(file).also { cachedMeta = it }
+        return synchronized(this) {
+            cachedMeta?.let { return@synchronized it }
+            val file = File(binPath)
+            check(file.isFile) { "内置二进制缺失：$binPath" }
+            sha256Of(file).also { cachedMeta = it }
+        }
     }
 
     /** 创建应用专属日志目录，返回绝对路径供 DW_LOG_DIR 使用；外部存储不可用时返回 null */
@@ -79,24 +82,12 @@ class PayloadStore(private val appContext: Context) {
     }
 
     /**
-     * 校验随 APK 安装的内置二进制是否就绪（不再向 /data/local/tmp 复制任何文件）。
-     * force=true 时输出「校验内置二进制」的日志，用于「校验内置文件」按钮。
+     * 检查随 APK 安装的内置二进制是否就绪（不再向 /data/local/tmp 复制任何文件）。
      */
     @Suppress("UNUSED_PARAMETER")
     suspend fun deploy(backend: ShellBackend, log: (String, LogLevel) -> Unit, force: Boolean = false): DeployResult =
         withContext(Dispatchers.IO) {
             val file = File(binPath)
-            val payloadMeta = try {
-                meta()
-            } catch (t: Throwable) {
-                log("内置二进制不可用: ${t.message ?: t.javaClass.simpleName}", LogLevel.ERROR)
-                return@withContext DeployResult(false, "内置二进制缺失，请重新安装 App", freshlyDeployed = false)
-            }
-            log(
-                if (force) "校验内置二进制 → $binPath (${payloadMeta.size} bytes)"
-                else "内置二进制 → $binPath (${payloadMeta.size} bytes)",
-                LogLevel.INFO,
-            )
             if (!file.isFile) {
                 log("应用安装目录中找不到 $LIB_NAME，请重新安装 App", LogLevel.ERROR)
                 return@withContext DeployResult(false, "内置二进制缺失，请重新安装 App", freshlyDeployed = false)
@@ -105,25 +96,29 @@ class PayloadStore(private val appContext: Context) {
                 log("内置二进制没有执行权限，无法以 shell 身份启动", LogLevel.ERROR)
                 return@withContext DeployResult(false, "内置二进制没有执行权限", freshlyDeployed = false)
             }
+            val size = file.length()
+            log(
+                if (force) "检查内置二进制 → $binPath ($size bytes)"
+                else "内置二进制 → $binPath ($size bytes)",
+                LogLevel.INFO,
+            )
             ensureLogDir()?.let { log("运行日志目录 → ${it.absolutePath}", LogLevel.INFO) }
                 ?: log("应用专属日志目录不可用，本次运行日志只保留在控制台", LogLevel.WARN)
-            log("内置二进制随 APK 安装，SHA-256 校验一致", LogLevel.SUCCESS)
+            log("内置二进制随 APK 签名安装，已就绪", LogLevel.SUCCESS)
             DeployResult(true, "内置二进制就绪", freshlyDeployed = false)
         }
 
     /**
      * 只读检查：
-     *  - 安装目录中的内置二进制（App 侧直接计算哈希，不依赖 shell）
+     *  - 安装目录中的内置二进制存在性与可执行权限（不再重复对 13 MB 二进制做无意义自比对哈希）
      *  - 应用专属日志目录的文件数量/大小
      *  - 旧版本遗留的 /data/local/tmp/dwroot_app 与上游运行目录 /data/local/tmp/dwroot
      */
     suspend fun inspect(backend: ShellBackend): PayloadDeployment = withContext(Dispatchers.IO) {
         val file = File(binPath)
         val installed = file.isFile
-        val payloadMeta = runCatching { meta() }.getOrNull()
-        val actualMeta = if (installed) runCatching { sha256Of(file) }.getOrNull() else null
-        val verified = installed && payloadMeta != null && actualMeta != null &&
-            actualMeta.size == payloadMeta.size && actualMeta.sha256 == payloadMeta.sha256
+        val sizeBytes = if (installed) file.length() else 0L
+        val verified = installed && file.canExecute() && sizeBytes > 0L
 
         val logs = logDir?.listFiles()?.filter { it.isFile }.orEmpty()
         val logCount = logs.size
@@ -166,7 +161,7 @@ class PayloadStore(private val appContext: Context) {
             checked = true,
             deployed = installed,
             verified = verified,
-            sizeBytes = if (installed) file.length() else 0L,
+            sizeBytes = sizeBytes,
             binPath = binPath,
             logDir = logDir?.absolutePath,
             logCount = logCount,

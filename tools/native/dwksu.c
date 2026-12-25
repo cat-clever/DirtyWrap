@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -113,13 +114,7 @@ struct ksu_set_feature_cmd {
 #define KSU_FEATURE_AVC_SPOOF 10003
 
 #define KSU_LIST_CAP 512
-
-struct ksu_get_allow_list_cmd {
-    u32 count;
-    u32 uids[KSU_LIST_CAP];
-    u16 out_count;
-    u16 total_count;
-};
+#define KSU_LIST_MAX_CAP 16384
 
 /* 与内核 ksu_new_get_allow_list_cmd 布局一致：count/total_count/柔性数组 uids[] */
 struct ksu_new_get_allow_list_cmd {
@@ -132,7 +127,21 @@ struct ksu_new_get_allow_list_cmd {
 /* 基础协议实现（返回 0 成功，负值为 -errno）                          */
 /* ------------------------------------------------------------------ */
 
+static _Atomic int g_ksu_driver_fd = -1;
+
+static int ksu_fd_matches_driver(int fd) {
+    if (fd < 0) return 0;
+    char path[64], target[256];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(path, target, sizeof(target) - 1);
+    if (n <= 0) return 0;
+    target[n] = '\0';
+    return strcmp(target, "anon_inode:[ksu_driver]") == 0;
+}
+
 static int ksu_open_driver_fd(void) {
+    int cached = atomic_load(&g_ksu_driver_fd);
+    if (ksu_fd_matches_driver(cached)) return cached;
     DIR *d = opendir("/proc/self/fd");
     if (!d) return -1;
     int found = -1;
@@ -150,6 +159,7 @@ static int ksu_open_driver_fd(void) {
         }
     }
     closedir(d);
+    if (found >= 0) atomic_store(&g_ksu_driver_fd, found);
     return found;
 }
 
@@ -241,23 +251,40 @@ static int ksu_set_profile(int fd, const char *key, int uid, int allow_su, int h
     return 0;
 }
 
-static int ksu_read_uid_list(int fd, int allow, u32 *out, int cap, int *total) {
-    struct ksu_new_get_allow_list_cmd *cmd = calloc(1, sizeof(struct ksu_new_get_allow_list_cmd) + sizeof(u32) * cap);
-    if (!cmd) return -ENOMEM;
-    cmd->count = (u16) cap;
-    cmd->total_count = 0;
+static int ksu_read_uid_list_dynamic(int fd, int allow, u32 **out_buf, int *total_out) {
+    int cap = KSU_LIST_CAP;
     int ioctl_nr = allow ? KSU_IOCTL_NEW_GET_ALLOW_LIST : KSU_IOCTL_NEW_GET_DENY_LIST;
-    if (ioctl(fd, ioctl_nr, cmd) != 0) {
-        int e = errno;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        struct ksu_new_get_allow_list_cmd *cmd =
+            calloc(1, sizeof(struct ksu_new_get_allow_list_cmd) + sizeof(u32) * (size_t) cap);
+        if (!cmd) return -ENOMEM;
+        cmd->count = (u16) cap;
+        cmd->total_count = 0;
+        if (ioctl(fd, ioctl_nr, cmd) != 0) {
+            int e = errno;
+            free(cmd);
+            return -e;
+        }
+        int total = cmd->total_count;
+        if (attempt == 0 && total > cap && cap < KSU_LIST_MAX_CAP) {
+            free(cmd);
+            cap = total > KSU_LIST_MAX_CAP ? KSU_LIST_MAX_CAP : total;
+            continue;
+        }
+        int n = cmd->count;
+        if (n > cap) n = cap;
+        u32 *buf = (u32 *) malloc(sizeof(u32) * (size_t) (n > 0 ? n : 1));
+        if (!buf) {
+            free(cmd);
+            return -ENOMEM;
+        }
+        for (int i = 0; i < n; i++) buf[i] = cmd->uids[i];
+        if (total_out) *total_out = total;
+        *out_buf = buf;
         free(cmd);
-        return -e;
+        return n;
     }
-    int n = cmd->count;
-    if (n > cap) n = cap;
-    for (int i = 0; i < n; i++) out[i] = cmd->uids[i];
-    if (total) *total = cmd->total_count;
-    free(cmd);
-    return n;
+    return -EIO;
 }
 
 static int ksu_get_feature(int fd, u32 id, u64 *value, int *supported) {
@@ -315,14 +342,14 @@ Java_com_dirtywrap_app_core_KsuNative_nativeInfo(JNIEnv *env, jobject thiz) {
 JNIEXPORT jintArray JNICALL
 Java_com_dirtywrap_app_core_KsuNative_nativeGetAppProfile(JNIEnv *env, jobject thiz, jstring jkey, jint uid) {
     (void) thiz;
-    struct ksu_info info;
-    int rc = ksu_probe(&info);
-    jint vals[5] = { rc == 0 ? 0 : abs(rc), 0, 0, 0, 0 };
-    if (rc != 0) return new_int_array(env, vals, 5);
+    jint vals[5] = { ENODEV, 0, 0, 0, 0 };
+    int fd = ksu_open_driver_fd();
+    if (fd < 0) return new_int_array(env, vals, 5);
+    if (!jkey) { vals[0] = EINVAL; return new_int_array(env, vals, 5); }
     const char *key = (*env)->GetStringUTFChars(env, jkey, NULL);
     if (!key) { vals[0] = EINVAL; return new_int_array(env, vals, 5); }
     struct ksu_profile_view v;
-    rc = ksu_get_profile(info.fd, key, uid, &v);
+    int rc = ksu_get_profile(fd, key, uid, &v);
     (*env)->ReleaseStringUTFChars(env, jkey, key);
     if (rc != 0) { vals[0] = abs(rc); return new_int_array(env, vals, 5); }
     vals[0] = 0;
@@ -336,27 +363,33 @@ Java_com_dirtywrap_app_core_KsuNative_nativeGetAppProfile(JNIEnv *env, jobject t
 JNIEXPORT jint JNICALL
 Java_com_dirtywrap_app_core_KsuNative_nativeSetAppProfile(JNIEnv *env, jobject thiz, jstring jkey, jint uid, jboolean allowSu, jboolean hide) {
     (void) thiz;
-    struct ksu_info info;
-    int rc = ksu_probe(&info);
-    if (rc != 0) return rc;
+    int fd = ksu_open_driver_fd();
+    if (fd < 0) return -ENODEV;
+    if (!jkey) return -EINVAL;
     const char *key = (*env)->GetStringUTFChars(env, jkey, NULL);
     if (!key) return -EINVAL;
-    rc = ksu_set_profile(info.fd, key, uid, allowSu ? 1 : 0, hide ? 1 : 0);
+    int rc = ksu_set_profile(fd, key, uid, allowSu ? 1 : 0, hide ? 1 : 0);
     (*env)->ReleaseStringUTFChars(env, jkey, key);
     return rc;
 }
 
 static jintArray read_uid_list_jni(JNIEnv *env, int allow) {
-    struct ksu_info info;
-    int rc = ksu_probe(&info);
-    if (rc != 0) return NULL;
-    u32 uids[KSU_LIST_CAP];
+    int fd = ksu_open_driver_fd();
+    if (fd < 0) return NULL;
+    u32 *uids = NULL;
     int total = 0;
-    int n = ksu_read_uid_list(info.fd, allow, uids, KSU_LIST_CAP, &total);
-    if (n < 0) return NULL;
-    jint *vals = (jint *) malloc(sizeof(jint) * (n > 0 ? n : 1));
-    if (!vals) return NULL;
+    int n = ksu_read_uid_list_dynamic(fd, allow, &uids, &total);
+    if (n < 0 || !uids) {
+        free(uids);
+        return NULL;
+    }
+    jint *vals = (jint *) malloc(sizeof(jint) * (size_t) (n > 0 ? n : 1));
+    if (!vals) {
+        free(uids);
+        return NULL;
+    }
     for (int i = 0; i < n; i++) vals[i] = (jint) uids[i];
+    free(uids);
     jintArray arr = new_int_array(env, vals, n);
     free(vals);
     return arr;
@@ -377,26 +410,25 @@ Java_com_dirtywrap_app_core_KsuNative_nativeGetDenyList(JNIEnv *env, jobject thi
 JNIEXPORT jlongArray JNICALL
 Java_com_dirtywrap_app_core_KsuNative_nativeGetFeature(JNIEnv *env, jobject thiz, jint id) {
     (void) thiz;
-    struct ksu_info info;
-    int rc = ksu_probe(&info);
-    if (rc != 0) {
-        jlong vals[3] = { abs(rc), 0, 0 };
+    int fd = ksu_open_driver_fd();
+    if (fd < 0) {
+        jlong vals[3] = { ENODEV, 0, 0 };
         return new_long_array(env, vals, 3);
     }
     u64 value = 0;
     int supported = 0;
-    rc = ksu_get_feature(info.fd, (u32) id, &value, &supported);
+    int rc = ksu_get_feature(fd, (u32) id, &value, &supported);
     jlong vals[3] = { rc == 0 ? 0 : abs(rc), (jlong) value, supported };
     return new_long_array(env, vals, 3);
 }
 
 JNIEXPORT jint JNICALL
 Java_com_dirtywrap_app_core_KsuNative_nativeSetFeature(JNIEnv *env, jobject thiz, jint id, jboolean enabled) {
+    (void) env;
     (void) thiz;
-    struct ksu_info info;
-    int rc = ksu_probe(&info);
-    if (rc != 0) return rc;
-    return ksu_set_feature(info.fd, (u32) id, enabled ? 1 : 0);
+    int fd = ksu_open_driver_fd();
+    if (fd < 0) return -ENODEV;
+    return ksu_set_feature(fd, (u32) id, enabled ? 1 : 0);
 }
 #else
 static void print_profile(const char *pkg, int uid) {
@@ -412,16 +444,19 @@ int main(int argc, char **argv) {
     int rc = ksu_probe(&info);
     printf("dwksu probe: rc=%d found=%d fd=%d version=%u flags=0x%x features=0x%x uapi=%u\n", rc, info.found, info.fd, info.version, info.flags, info.features, info.uapi_version);
     if (rc != 0) return 1;
-    u32 uids[KSU_LIST_CAP];
+    u32 *uids = NULL;
     int total = 0;
-    int n = ksu_read_uid_list(info.fd, 1, uids, KSU_LIST_CAP, &total);
+    int n = ksu_read_uid_list_dynamic(info.fd, 1, &uids, &total);
     printf("allow list: n=%d total=%d:", n, total);
     for (int i = 0; i < n; i++) printf(" %u", uids[i]);
     printf("\n");
-    n = ksu_read_uid_list(info.fd, 0, uids, KSU_LIST_CAP, &total);
+    free(uids);
+    uids = NULL;
+    n = ksu_read_uid_list_dynamic(info.fd, 0, &uids, &total);
     printf("deny(non-root profile) list: n=%d total=%d:", n, total);
     for (int i = 0; i < n; i++) printf(" %u", uids[i]);
     printf("\n");
+    free(uids);
     u32 ids[] = { 1, 4, 16, 10003 };
     for (unsigned i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
         u64 value = 0; int sup = 0;

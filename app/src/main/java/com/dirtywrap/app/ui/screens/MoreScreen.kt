@@ -149,11 +149,11 @@ fun MoreScreen(
     onOpenApp: (String?) -> Unit,
     onConnect: () -> Unit,
 ) {
-    val busy = state.session.busy
+    val busy = state.session.busy || state.oneClickActive
     val ready = state.shell.ready && !busy
     // Root shell 打开时允许进入恢复流程（restore 前会自动关闭 Root shell，重启则直接生效）。
     val restoreBlocked = state.oneClickActive || state.deployment.working || state.restoreCheck.rebooting ||
-        (busy && !state.session.rootShellActive)
+        (state.session.busy && !state.session.rootShellActive)
     val status = LocalStatusColors.current
     val supportsDynamic = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     LazyColumn(
