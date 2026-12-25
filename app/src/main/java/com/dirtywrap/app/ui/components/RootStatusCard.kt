@@ -128,7 +128,7 @@ fun RootStatusCard(
                         }
                     }
                     Text(
-                        "SELinux ${root.selinuxLabel} · App 直连 ${root.suPath ?: RootInspector.SU_PATH} · 内核内存态，重启后需重新提权",
+                        "SELinux ${root.selinuxLabel} · ${if (root.viaLocalSu) "App 直连" else "经 Shell 通道调用"} ${root.suPath ?: RootInspector.SU_PATH} · 内核内存态，重启后需重新提权",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

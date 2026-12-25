@@ -261,7 +261,7 @@ fun MoreScreen(
                     title = "启动 Shevery / Shizuku 服务",
                     subtitle = when {
                         state.shell.ready -> "已连接 · ${state.shell.uidLabel}"
-                        state.root.available -> "Root 已生效 · App 直连本机 su"
+                        state.root.available -> if (state.root.viaLocalSu) "Root 已生效 · App 直连本机 su" else "Root 已生效 · 请保持 Shizuku 在线"
                         state.shell.sheveryInstalled -> "Shevery 已安装但服务未运行，点击启动"
                         state.shell.shizukuInstalled -> "Shizuku 已安装但服务未运行，点击启动"
                         else -> "未检测到 Shevery/Shizuku，点击重试"

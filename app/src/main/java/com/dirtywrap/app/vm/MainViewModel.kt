@@ -182,6 +182,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /** 本次 full 会话是否因 Stage 0 失败而退出（用于自动回退 Stage 1） */
     @Volatile
     private var stage0FailedInSession = false
+    /** 本次 full 会话是否命中非 Stage 0 致命前置错误（如非 4K 页、并发锁冲突、快照损坏），命中时不盲目回退 Stage 1 */
+    @Volatile
+    private var fatalPreflightFailureInSession = false
     private var sessionJob: Job? = null
     private var pumpJob: Job? = null
     private var restoreJob: Job? = null
@@ -199,8 +202,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
     private val binderDead = Shizuku.OnBinderDeadListener {
         _state.update { it.copy(shell = it.shell.copy(binding = false, granted = false, uid = -1)) }
-        // 已经拿到 Root 时，Shizuku 断开不应把 Root 状态清掉：本机 su 直连仍然可用。
-        if (!_state.value.root.available) {
+        if (_state.value.root.available) {
+            // 若 Root 仅经 Shizuku 通道测得、App 进程直连 su 未曾确认，断开后立刻重测本机 su，避免虚假保持「已获取 Root」。
+            if (!localSuConfirmed.get()) {
+                checkRoot(announce = false)
+            }
+        } else {
             _state.update {
                 it.copy(root = RootStatus(checked = false, detail = "Shizuku 服务已断开，连接后自动检测"))
             }
@@ -548,7 +555,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val parsedDirect = RootInspector.parse(directResult)
                 if (parsedDirect.available) {
                     localSuConfirmed.set(true)
-                    status = parsedDirect
+                    status = parsedDirect.copy(viaLocalSu = true)
                 } else {
                     localSuConfirmed.set(false)
                     status = parsedDirect
@@ -569,7 +576,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         stderr = "su 执行异常: ${t.javaClass.simpleName} ${t.message ?: ""}".trim(),
                     )
                 }
-                status = RootInspector.parse(shellResult)
+                status = RootInspector.parse(shellResult).copy(viaLocalSu = false)
             }
 
             var finalStatus = status ?: RootStatus(
@@ -648,8 +655,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(toast = "会话进行中，请先停止或等待完成后再恢复") }
             return
         }
-        // Root 生效后即使 Shizuku/Shevery 已断开，也应能打开恢复流程并通过本机 su 重启手机。
-        if (!s.shell.ready && !s.root.available && !localSu.ready()) {
+        // Root 生效后即使 Shizuku/Shevery 已断开，也应能打开恢复流程并通过本机 su 重启手机；
+        // 同时用 backend.ready() 兜底，避免 Shizuku 刚启动尚未回调时误拒。
+        if (!s.shell.ready && !backend.ready() && !s.root.available && !localSu.ready()) {
             _state.update { it.copy(toast = "恢复需要先连接 Shell 通道：请启动并授权 Shevery / Shizuku") }
             return
         }
@@ -662,6 +670,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         restoreJob = viewModelScope.launch(Dispatchers.IO) {
+            refreshShell()
+            if (!_state.value.restoreCheck.visible) return@launch
             val rootStatus = withTimeoutOrNull(12_000L) { runFreshRootCheck(announce = false) }
             if (!_state.value.restoreCheck.visible) return@launch
 
@@ -688,6 +698,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 else -> dep == null || dep.error != null
             }
             val runtimePresent = !uncertain && shellReady && dep?.runtimePresent == true
+            val stage0Orphan = !uncertain && !rebootNeeded && shellReady && dep?.stage0Orphan == true
             _state.update { st ->
                 if (!st.restoreCheck.visible) st else st.copy(
                     restoreCheck = st.restoreCheck.copy(
@@ -695,6 +706,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         uncertain = uncertain,
                         rebootNeeded = rebootNeeded,
                         runtimePresent = runtimePresent,
+                        stage0Orphan = stage0Orphan,
                     ),
                 )
             }
@@ -843,31 +855,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun startSession(action: ExploitAction, oneClick: Boolean, stage0Skipped: Boolean = false) {
         oneClickFlow = oneClick
         stage0FailedInSession = false
+        fatalPreflightFailureInSession = false
         stopRequested = false
         interactiveCommandSent = false
         sawProcessOutput = false
         outputStreamOpened.set(false)
         _state.update {
             val keepRootProgress = action == ExploitAction.ROOT_SU
+            // 仅在 Root 已实测可用时才在打开 Root shell 时保留/补全进度；
+            // 未获取 Root 时手动点 ROOT_SU 不可提前把进度写满，避免 su 失败后残留虚假 3/3 并落盘。
+            val nextChain = when {
+                keepRootProgress && it.root.available -> it.chain.copy(
+                    bridge = true,
+                    hook = true,
+                    permissive = true,
+                    rootShell = true,
+                )
+                keepRootProgress -> it.chain
+                else -> ChainProgress()
+            }
             it.copy(
                 session = SessionState(phase = SessionPhase.PREPARING, action = action, startedAt = System.currentTimeMillis()),
-                // 打开 Root shell 时保留刚才的提权进度，不再把进度条清空
-                chain = if (keepRootProgress) {
-                    ChainProgress(
-                        stage0 = it.chain.stage0,
-                        bridge = true,
-                        hook = true,
-                        permissive = true,
-                        rootShell = true,
-                    )
-                } else {
-                    ChainProgress()
-                },
+                chain = nextChain,
                 oneClickActive = oneClick,
                 stage0Skipped = if (keepRootProgress) it.stage0Skipped else stage0Skipped,
             )
         }
-        _state.value.let { saveProgress(it.chain, it.stage0Skipped) }
+        val stateAfterStart = _state.value
+        if (action != ExploitAction.ROOT_SU || stateAfterStart.root.available) {
+            saveProgress(stateAfterStart.chain, stateAfterStart.stage0Skipped)
+        }
         sessionJob = viewModelScope.launch(Dispatchers.IO) {
             if (oneClick && action == ExploitAction.FULL) {
                 appendLog("⏳ 一键提权开始：先尝试标准方案；若本机不适用会自动切换备用方案，请保持解锁…", LogLevel.INFO)
@@ -1066,6 +1083,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (action == ExploitAction.FULL && explicitStage0Fail) {
             stage0FailedInSession = true
         }
+        // 非 Stage 0 兼容类的前置/环境致命错误：不应误当成「Stage 0 不兼容」继续回退 Stage 1。
+        val fatalPreflight = lower.contains("requires 4k kernel pages") ||
+            lower.contains("another setup/full/restore instance is active") ||
+            lower.contains("snapshot is missing/invalid") ||
+            lower.contains("target bytes match neither payload nor saved snapshot") ||
+            lower.contains("no restore snapshot exists") ||
+            lower.contains("no valid restore snapshot")
+        if (action == ExploitAction.FULL && fatalPreflight) {
+            fatalPreflightFailureInSession = true
+        }
         if (level == LogLevel.ERROR) return
 
         if (lower.contains("failed") || lower.contains("error -")) return
@@ -1167,6 +1194,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val ambiguousEarlyExit = !confirmedStage0Fail && !chainNow.stage0 && !chainNow.bridge &&
             sawProcessOutput && exit != null && exit in 1..125
         val fallbackToStage1 = autoFlow && action == ExploitAction.FULL && phase == SessionPhase.FAILED &&
+            !fatalPreflightFailureInSession &&
             (confirmedStage0Fail || ambiguousEarlyExit) && !stopRequested && error == null && _state.value.shell.ready
         _state.update {
             it.copy(
@@ -1242,17 +1270,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             refreshDeployment()
         }
 
-        // ③ 一键流程结束但未进入 Root shell：复位标记并给出友好指引
+        // ③ 一键流程结束但未进入 Root shell：复位标记并给出友好指引（覆盖 FULL 与自动回退的 STAGE1）
         if (autoFlow) {
             oneClickFlow = false
             _state.update { it.copy(oneClickActive = false) }
+            val isOneClickAction = action == ExploitAction.FULL || action == ExploitAction.STAGE1
             when {
                 action == ExploitAction.FULL && wasRootShell -> Unit
-                action == ExploitAction.FULL && phase == SessionPhase.FAILED && !stopRequested -> {
+                isOneClickAction && phase == SessionPhase.FAILED && !stopRequested -> {
                     appendLog("ℹ 一键提权未完成。请保持手机解锁后再点一次「一键提权」重试；详细原因已保留在控制台日志中。", LogLevel.WARN)
                     _state.update { it.copy(toast = "提权未完成，可再点一次「一键提权」重试") }
                 }
-                action == ExploitAction.FULL && phase == SessionPhase.STOPPED -> {
+                isOneClickAction && phase == SessionPhase.STOPPED -> {
                     appendLog("ℹ 一键提权已停止，需要时可随时重新点「一键提权」。", LogLevel.INFO)
                 }
             }
@@ -1429,15 +1458,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     .sortedWith(compareBy<ManagedApp> { it.label.lowercase() }.thenBy { it.packageName })
                     .toList()
                 val uidToPkgs = apps.groupBy({ it.uid }, { it.packageName })
-                val grants = KsuNative.allowList() ?: emptySet()
-                val denies = KsuNative.denyList() ?: emptySet()
-                val hidden = denies.filter { uid ->
+                val rawGrants = KsuNative.allowList()
+                val rawDenies = KsuNative.denyList()
+                val listReadError = when {
+                    rawGrants == null && rawDenies == null -> "读取授权与隐藏列表失败（内核接口未返回数据）"
+                    rawGrants == null -> "读取 Root 授权列表失败（内核接口未返回数据）"
+                    rawDenies == null -> "读取隐藏列表失败（内核接口未返回数据）"
+                    else -> null
+                }
+                val computedHidden = rawDenies?.filter { uid ->
                     val pkgs = uidToPkgs[uid] ?: return@filter false
                     pkgs.any { pkg ->
                         val prof = KsuNative.getAppProfile(pkg, uid)
                         prof != null && prof.exists && !prof.allowSu && prof.hidden
                     }
-                }.toSet()
+                }?.toSet()
                 val feats = KsuFeatureIds.STEALTH_IDS.mapNotNull { id ->
                     KsuNative.getFeature(id)?.takeIf { it.supported }?.let { id to it }
                 }.toMap()
@@ -1456,10 +1491,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             needRestart = false,
                             kernelLabel = label,
                             apps = apps,
-                            grants = grants,
-                            hidden = hidden,
+                            grants = rawGrants ?: st.rootManager.grants,
+                            hidden = computedHidden ?: st.rootManager.hidden,
                             features = feats,
-                            error = null,
+                            error = listReadError,
                         ),
                     )
                 }
@@ -1610,8 +1645,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     else "✓ 已撤销「${target.label}」的 Root 授权",
                     LogLevel.SUCCESS,
                 )
-                _state.update {
-                    it.copy(
+                _state.update { st ->
+                    val rmNow = st.rootManager
+                    st.copy(
+                        rootManager = rmNow.copy(
+                            grants = if (grant) rmNow.grants + target.uid else rmNow.grants - target.uid,
+                            hidden = rmNow.hidden - target.uid,
+                            busyUids = rmNow.busyUids - target.uid,
+                        ),
                         toast = if (grant) "已允许「${target.label}」使用 Root，下次启动生效"
                         else "已撤销「${target.label}」的 Root 授权",
                     )
@@ -1619,9 +1660,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 val msg = KsuNative.errnoText(rc)
                 appendLog("✗ 更新「${target.label}」Root 授权失败：$msg", LogLevel.ERROR)
-                _state.update { it.copy(toast = "操作失败：$msg") }
+                _state.update { st ->
+                    st.copy(
+                        rootManager = st.rootManager.copy(busyUids = st.rootManager.busyUids - target.uid),
+                        toast = "操作失败：$msg",
+                    )
+                }
             }
-            _state.update { it.copy(rootManager = it.rootManager.copy(busyUids = it.rootManager.busyUids - target.uid)) }
             refreshRootManager()
         }
     }
@@ -1647,6 +1692,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(rootManager = it.rootManager.copy(busyUids = it.rootManager.busyUids + target.uid)) }
         viewModelScope.launch(Dispatchers.IO) {
             var warning: String? = null
+            val enabledStealth = mutableSetOf<Int>()
             if (hide) {
                 val failed = mutableListOf<String>()
                 KsuFeatureIds.STEALTH_IDS.forEach { id ->
@@ -1654,6 +1700,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (!cur.supported || cur.enabled) return@forEach
                     val rc = KsuNative.setFeature(id, true)
                     if (rc == 0) {
+                        enabledStealth += id
                         appendLog("✓ 已开启隐藏增强：${rootFeatureName(id)}", LogLevel.SUCCESS)
                     } else {
                         failed += "${rootFeatureName(id)}（${KsuNative.errnoText(rc)}）"
@@ -1671,8 +1718,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     else "✓ 已关闭「${target.label}」的隐藏",
                     LogLevel.SUCCESS,
                 )
-                _state.update {
-                    it.copy(
+                _state.update { st ->
+                    val rmNow = st.rootManager
+                    val nextFeatures = if (enabledStealth.isEmpty()) rmNow.features else {
+                        rmNow.features.toMutableMap().apply {
+                            enabledStealth.forEach { id -> this[id] = KsuNative.FeatureState(supported = true, enabled = true) }
+                        }
+                    }
+                    st.copy(
+                        rootManager = rmNow.copy(
+                            hidden = if (hide) rmNow.hidden + target.uid else rmNow.hidden - target.uid,
+                            features = nextFeatures,
+                            busyUids = rmNow.busyUids - target.uid,
+                        ),
                         toast = when {
                             !hide -> "已关闭「${target.label}」的隐藏"
                             warning != null -> "已隐藏「${target.label}」，部分增强未开启"
@@ -1683,9 +1741,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 val msg = KsuNative.errnoText(rc)
                 appendLog("✗ 更新「${target.label}」隐藏设置失败：$msg", LogLevel.ERROR)
-                _state.update { it.copy(toast = "操作失败：$msg") }
+                _state.update { st ->
+                    val rmNow = st.rootManager
+                    val nextFeatures = if (enabledStealth.isEmpty()) rmNow.features else {
+                        rmNow.features.toMutableMap().apply {
+                            enabledStealth.forEach { id -> this[id] = KsuNative.FeatureState(supported = true, enabled = true) }
+                        }
+                    }
+                    st.copy(
+                        rootManager = rmNow.copy(
+                            features = nextFeatures,
+                            busyUids = rmNow.busyUids - target.uid,
+                        ),
+                        toast = "操作失败：$msg",
+                    )
+                }
             }
-            _state.update { it.copy(rootManager = it.rootManager.copy(busyUids = it.rootManager.busyUids - target.uid)) }
             refreshRootManager()
         }
     }
@@ -1699,13 +1770,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val rc = KsuNative.setFeature(id, enabled)
             if (rc == 0) {
                 appendLog("✓ 已${if (enabled) "开启" else "关闭"}隐藏增强：${rootFeatureName(id)}", LogLevel.SUCCESS)
-                _state.update { it.copy(toast = "已${if (enabled) "开启" else "关闭"} ${rootFeatureName(id)}") }
+                _state.update { st ->
+                    val rmNow = st.rootManager
+                    st.copy(
+                        rootManager = rmNow.copy(
+                            features = rmNow.features + (id to KsuNative.FeatureState(supported = true, enabled = enabled)),
+                            featureBusy = false,
+                        ),
+                        toast = "已${if (enabled) "开启" else "关闭"} ${rootFeatureName(id)}",
+                    )
+                }
             } else {
                 val msg = KsuNative.errnoText(rc)
                 appendLog("✗ 设置 ${rootFeatureName(id)} 失败：$msg", LogLevel.ERROR)
-                _state.update { it.copy(toast = "设置失败：$msg") }
+                _state.update { st ->
+                    st.copy(
+                        rootManager = st.rootManager.copy(featureBusy = false),
+                        toast = "设置失败：$msg",
+                    )
+                }
             }
-            _state.update { it.copy(rootManager = it.rootManager.copy(featureBusy = false)) }
             refreshRootManager()
         }
     }

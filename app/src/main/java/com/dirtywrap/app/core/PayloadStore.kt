@@ -151,11 +151,33 @@ class PayloadStore(private val appContext: Context) {
             fi
             echo "LEGACY_COUNT=${'$'}cnt"
             echo "LEGACY_BYTES=${'$'}(dir_bytes '$LEGACY_DIR')"
-            if [ -d '$RUNTIME_DIR' ]; then
-              echo "RUNTIME=1"
+            stage0_snap=0
+            if [ -f '$RUNTIME_DIR/iptables.orig' ] && [ -f '$RUNTIME_DIR/iptables.meta' ] && [ -f '$RUNTIME_DIR/iptables.auth' ]; then
+              stage0_snap=1
+            fi
+            stage0_listen=0
+            if grep -qiE ':B26E[[:space:]]+[0-9A-Fa-f]+:[0-9A-Fa-f]+[[:space:]]+0A([[:space:]]|${'$'})' /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
+              stage0_listen=1
+            fi
+            stage0_orphan=0
+            if [ "${'$'}stage0_snap" = "0" ] && { [ "${'$'}stage0_listen" = "1" ] || [ -f '$RUNTIME_DIR/iptables.auth' ]; }; then
+              stage0_orphan=1
+            fi
+            echo "STAGE0_SNAP=${'$'}stage0_snap"
+            echo "STAGE0_ORPHAN=${'$'}stage0_orphan"
+            if [ "${'$'}stage0_snap" = "1" ]; then
+              snap_bytes=0
+              for sf in '$RUNTIME_DIR/iptables.orig' '$RUNTIME_DIR/iptables.meta' '$RUNTIME_DIR/iptables.auth'; do
+                sz=${'$'}(wc -c < "${'$'}sf" 2>/dev/null)
+                set -- ${'$'}sz
+                if [ -n "${'$'}1" ] && [ "${'$'}1" -ge 0 ] 2>/dev/null; then
+                  snap_bytes=${'$'}((snap_bytes + ${'$'}1))
+                fi
+              done
+              echo "RUNTIME_BYTES=${'$'}snap_bytes"
+            elif [ -d '$RUNTIME_DIR' ]; then
               echo "RUNTIME_BYTES=${'$'}(dir_bytes '$RUNTIME_DIR')"
             else
-              echo "RUNTIME=0"
               echo "RUNTIME_BYTES=0"
             fi
         """.trimIndent()
@@ -179,7 +201,8 @@ class PayloadStore(private val appContext: Context) {
             logBytes = logBytes,
             legacyCount = map["LEGACY_COUNT"]?.toIntOrNull() ?: 0,
             legacyBytes = map["LEGACY_BYTES"]?.toLongOrNull() ?: 0L,
-            runtimePresent = map["RUNTIME"] == "1",
+            runtimePresent = map["STAGE0_SNAP"] == "1",
+            stage0Orphan = map["STAGE0_ORPHAN"] == "1",
             runtimeBytes = map["RUNTIME_BYTES"]?.toLongOrNull() ?: 0L,
         )
     }

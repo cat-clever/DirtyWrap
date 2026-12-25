@@ -83,9 +83,9 @@ object DeviceInspector {
         val result = backend.exec(script, timeoutMs = 12_000L)
         if (result.stdout.isBlank()) {
             val detail = when {
-                result.timedOut -> "shell 读取超时"
+                result.timedOut -> "$source 读取超时"
                 result.stderr.isNotBlank() -> result.stderr.trim()
-                else -> "shell 读取失败 (exit ${result.exitCode})"
+                else -> "$source 读取失败 (exit ${result.exitCode})"
             }
             return base.copy(error = detail)
         }
@@ -98,6 +98,18 @@ object DeviceInspector {
                 val value = m.groupValues[2].trim()
                 if (key == "PATH") found += value else map[key] = value
             }
+        }
+        // 必须命中协议标记（如 @@KERNEL 等），防止 su/sh 把报错打印到 stdout 时误判为「实测成功且关键路径全缺失」
+        if (map.isEmpty() && found.isEmpty()) {
+            val raw = listOf(result.stderr.trim(), result.stdout.trim())
+                .filter { it.isNotEmpty() }
+                .joinToString(" / ")
+            val detail = when {
+                result.timedOut -> "$source 读取超时"
+                raw.isNotBlank() -> raw.take(160)
+                else -> "$source 读取失败 (exit ${result.exitCode})"
+            }
+            return base.copy(error = detail)
         }
         val release = map["KERNEL"]?.takeIf { it.isNotEmpty() } ?: base.kernel.release
         val kernel = KernelCompat.parse(release)

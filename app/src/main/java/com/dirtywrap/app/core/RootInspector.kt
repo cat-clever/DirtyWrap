@@ -25,7 +25,7 @@ object RootInspector {
      * 使用单引号包裹给 su 的输入，避免外层 shell 展开。
      */
     val SCRIPT: String = """
-out=${'$'}(printf 'id; getenforce; exit\n' | $SU_PATH 2>&1)
+out=${'$'}(printf 'id; getenforce; exit 0\n' | $SU_PATH 2>&1)
 rc=${'$'}?
 echo "$RC_PREFIX${'$'}rc"
 printf '%s\n' "${'$'}out" | sed 's/^/$OUT_PREFIX/'
@@ -82,8 +82,12 @@ true
         }
 
         val summary = when {
-            rc == null && outLines.isEmpty() -> result.stderr.trim().take(160)
-                .ifEmpty { "su 检测无输出 (exit ${result.exitCode})" }
+            rc == null && outLines.isEmpty() -> {
+                val raw = listOf(result.stderr.trim(), result.stdout.trim())
+                    .filter { it.isNotEmpty() }
+                    .joinToString(" / ")
+                raw.take(160).ifEmpty { "su 检测无输出 (exit ${result.exitCode})" }
+            }
             rc == 127 -> "su 不存在或不可执行 (exit 127)"
             rc == 126 -> "su 无执行权限 (exit 126)"
             rc == 0 -> "su 已返回，但未得到 uid=0(root)"

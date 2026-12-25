@@ -268,8 +268,12 @@ fun ConsoleScreen(
                     session.busy && session.action == ExploitAction.STAGE1 && state.oneClickActive ->
                         "备用方案进行中 · 请保持解锁，完成后会自动打开 Root shell"
                     session.busy -> "正在执行：${session.action?.title ?: "任务"}"
-                    session.action != null -> "上次操作：${session.action.title}" +
-                        if (state.oneClickActive) " · 正在确认 Root" else if (session.exitCode == 0) "" else " · 未完成"
+                    session.action != null -> "上次操作：${session.action.title}" + when {
+                        state.oneClickActive -> " · 正在确认 Root"
+                        session.phase == SessionPhase.FAILED -> " · 未完成"
+                        session.phase == SessionPhase.STOPPED -> " · 已停止"
+                        else -> ""
+                    }
                     else -> "提权过程与命令输出会实时显示在这里"
                 },
                 style = MaterialTheme.typography.bodySmall,

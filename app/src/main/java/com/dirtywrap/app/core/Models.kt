@@ -188,8 +188,10 @@ data class PayloadDeployment(
     /** 旧版本遗留的 /data/local/tmp/dwroot_app 目录（二进制、旧日志等） */
     val legacyCount: Int = 0,
     val legacyBytes: Long = 0L,
-    /** 上游运行目录 /data/local/tmp/dwroot（内核模块固定引用，无法随安装目录迁移） */
+    /** 上游运行目录 /data/local/tmp/dwroot 中的标准方案（Stage 0）有效快照是否完整存在（可执行 restore） */
     val runtimePresent: Boolean = false,
+    /** 是否检测到标准方案监听器或认证 token 残留但缺少完整快照（需重启恢复） */
+    val stage0Orphan: Boolean = false,
     val runtimeBytes: Long = 0L,
     val error: String? = null,
 )
@@ -207,6 +209,8 @@ data class RootStatus(
     val context: String? = null,
     val selinuxEnforcing: Boolean? = null,
     val suPath: String? = null,
+    /** 本次 Root 是否由 App 进程直连本机 /system/bin/su 确认（false 表示经 Shizuku Shell 通道或未确认） */
+    val viaLocalSu: Boolean = false,
     val detail: String? = null,
     val checkedAt: Long = 0L,
 ) {
@@ -240,6 +244,7 @@ data class RestoreDialogState(
     val preparing: Boolean = false,
     val rebootNeeded: Boolean = false,
     val runtimePresent: Boolean = false,
+    val stage0Orphan: Boolean = false,
     val uncertain: Boolean = false,
     val rebooting: Boolean = false,
 )

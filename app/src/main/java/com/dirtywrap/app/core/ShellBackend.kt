@@ -2,14 +2,19 @@ package com.dirtywrap.app.core
 
 import android.content.pm.PackageManager
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 import rikka.shizuku.ShizukuRemoteProcess
 import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class ShellResult(
     val exitCode: Int,
@@ -94,22 +99,22 @@ fun Process.waitForCompat(timeoutMs: Long): Boolean = when (this) {
     else -> waitFor(timeoutMs, TimeUnit.MILLISECONDS)
 }
 
-/** 执行一次性命令并收集 stdout / stderr（带超时与取消保护） */
+/** 执行一次性命令并收集 stdout / stderr（带超时与即时取消保护） */
 suspend fun ShellBackend.exec(command: String, timeoutMs: Long = 15_000L): ShellResult =
     withContext(Dispatchers.IO) {
+        ensureActive()
         val process = try {
             open(command)
         } catch (t: Throwable) {
             val cause = t.cause ?: t
             return@withContext ShellResult(-1, "", cause.message ?: cause.javaClass.simpleName)
         }
-        val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) {
-                runCatching { process.destroy() }
-                runCatching { process.inputStream.close() }
-                runCatching { process.errorStream.close() }
-            }
+        // 本地子进程（如 LocalSuBackend）不会写入 stdin，立即关闭 outputStream 既避免 FD 泄漏，
+        // 也防止读 stdin 的子命令阻塞到超时；ShizukuRemoteProcess 的 outputStream 是惰性 Binder IPC，不主动打开。
+        if (process !is ShizukuRemoteProcess) {
+            runCatching { process.outputStream.close() }
         }
+        val done = AtomicBoolean(false)
         val out = StringBuffer()
         val err = StringBuffer()
         val outReader = Thread {
@@ -132,41 +137,68 @@ suspend fun ShellBackend.exec(command: String, timeoutMs: Long = 15_000L): Shell
             isDaemon = true
             name = "dw-stderr"
         }
-        try {
-            outReader.start()
-            errReader.start()
-            var waitError: Throwable? = null
-            val finished = try {
-                process.waitForCompat(timeoutMs)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (t: Throwable) {
-                waitError = t
-                false
-            }
-            if (!finished) {
-                runCatching { process.destroy() }
-                if (process.isProcessAlive()) runCatching { process.destroyForcibly() }
-                runCatching { process.inputStream.close() }
-                runCatching { process.errorStream.close() }
-            }
-            runCatching { outReader.join(800) }
-            runCatching { errReader.join(800) }
-            val code = if (finished) runCatching { process.exitValue() }.getOrDefault(-1) else -1
-            val stderrText = buildString {
-                append(err.toString())
-                if (waitError != null && isBlank()) {
-                    append(waitError.message ?: waitError.javaClass.simpleName)
+        coroutineScope {
+            // 在进入 waitForCompat 前先用 UNDISPATCHED 挂起 awaitCancellation；
+            // 取消时恢复回调派发回 Dispatchers.IO，立刻异步销毁子进程并关闭流以打断阻塞等待，
+            // 既避免 invokeOnCompletion(onCancelling=false) 无法打断等待，也避免在主线程同步调 Binder IPC。
+            val cancelWatcher = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    if (done.compareAndSet(false, true)) {
+                        runCatching { process.destroy() }
+                        if (process.isProcessAlive()) runCatching { process.destroyForcibly() }
+                        runCatching { process.inputStream.close() }
+                        runCatching { process.errorStream.close() }
+                        if (process !is ShizukuRemoteProcess) {
+                            runCatching { process.outputStream.close() }
+                        }
+                    }
                 }
             }
-            ensureActive()
-            ShellResult(code, out.toString(), stderrText, timedOut = !finished && waitError == null)
-        } finally {
-            cancelHandle?.dispose()
-            if (process.isProcessAlive()) {
-                runCatching { process.destroy() }
+            try {
+                outReader.start()
+                errReader.start()
+                var waitError: Throwable? = null
+                val finished = try {
+                    process.waitForCompat(timeoutMs)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    waitError = t
+                    false
+                }
+                if (!finished) {
+                    runCatching { process.destroy() }
+                    if (process.isProcessAlive()) runCatching { process.destroyForcibly() }
+                    runCatching { process.inputStream.close() }
+                    runCatching { process.errorStream.close() }
+                }
+                if (isActive) {
+                    runCatching { outReader.join(800) }
+                    runCatching { errReader.join(800) }
+                }
+                val code = if (finished) runCatching { process.exitValue() }.getOrDefault(-1) else -1
+                val stderrText = buildString {
+                    append(err.toString())
+                    if (waitError != null && isBlank()) {
+                        append(waitError.message ?: waitError.javaClass.simpleName)
+                    }
+                }
+                ensureActive()
+                ShellResult(code, out.toString(), stderrText, timedOut = !finished && waitError == null)
+            } finally {
+                done.set(true)
+                cancelWatcher.cancel()
+                if (process.isProcessAlive()) {
+                    runCatching { process.destroy() }
+                    if (process.isProcessAlive()) runCatching { process.destroyForcibly() }
+                }
+                runCatching { process.inputStream.close() }
+                runCatching { process.errorStream.close() }
+                if (process !is ShizukuRemoteProcess) {
+                    runCatching { process.outputStream.close() }
+                }
             }
-            runCatching { process.inputStream.close() }
-            runCatching { process.errorStream.close() }
         }
     }

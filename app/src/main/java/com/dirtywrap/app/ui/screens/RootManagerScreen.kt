@@ -597,7 +597,7 @@ fun RootManagerScreen(
                     Spacer(Modifier.height(4.dp))
                     metas.forEach { meta ->
                         val fs = rm.features[meta.id] ?: KsuNative.FeatureState(false, false)
-                        FeatureRow(meta, fs, enabled = !rm.featureBusy && !state.session.busy, onChange = { onToggleFeature(meta.id, it) })
+                        FeatureRow(meta, fs, enabled = !rm.featureBusy, onChange = { onToggleFeature(meta.id, it) })
                     }
                 }
             }

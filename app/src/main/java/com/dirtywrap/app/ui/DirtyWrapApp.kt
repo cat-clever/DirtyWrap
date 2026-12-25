@@ -300,6 +300,7 @@ private fun RestoreSheet(
         check.preparing -> status.info
         check.uncertain -> status.warn
         check.rebootNeeded -> status.warn
+        check.stage0Orphan -> status.warn
         check.runtimePresent -> status.info
         else -> status.ok
     }
@@ -307,7 +308,8 @@ private fun RestoreSheet(
         check.preparing -> "正在检测 Root 权限与临时文件，请稍候"
         check.uncertain -> "检测未完成，暂时无法判断是否需要重启"
         check.rebootNeeded -> "检测到 Root 权限仍然有效"
-        check.runtimePresent -> "检测到标准方案的运行目录仍有残留"
+        check.stage0Orphan -> "检测到标准方案通道残留，但缺少有效快照"
+        check.runtimePresent -> "检测到标准方案的 iptables 快照残留"
         else -> "未检测到 Root 或标准方案残留"
     }
 
@@ -347,7 +349,7 @@ private fun RestoreSheet(
                             color = accent,
                             strokeWidth = 2.dp,
                         )
-                        check.rebootNeeded -> Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = accent, modifier = Modifier.size(24.dp))
+                        check.rebootNeeded || check.stage0Orphan -> Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = accent, modifier = Modifier.size(24.dp))
                         check.uncertain -> Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = accent, modifier = Modifier.size(24.dp))
                         check.runtimePresent -> Icon(Icons.Rounded.Restore, contentDescription = null, tint = accent, modifier = Modifier.size(24.dp))
                         else -> Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = accent, modifier = Modifier.size(24.dp))
@@ -405,10 +407,23 @@ private fun RestoreSheet(
                             color = scheme.onSurfaceVariant,
                         )
                     }
+                    check.stage0Orphan -> {
+                        Text("建议重启手机以彻底恢复", style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
+                        Text(
+                            "当前没有检测到 Root，但检测到标准方案的本地监听或认证文件仍在，且缺少完整的 iptables 恢复快照，无法通过 restore 自动还原。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = scheme.onSurfaceVariant,
+                        )
+                        Text(
+                            "重启手机会自动重置内存中的页缓存补丁并结束残留通道，恢复到本次开机前的状态。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = scheme.onSurfaceVariant,
+                        )
+                    }
                     check.runtimePresent -> {
                         Text("可以直接恢复，无需重启", style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
                         Text(
-                            "当前没有检测到 Root，但标准方案留下的运行目录仍然存在（约 ${formatByteSize(runtimeBytes)}）。可以先执行 restore 关闭临时通道并还原 iptables 快照，正常情况下不需要重启手机。",
+                            "当前没有检测到 Root，但标准方案的 iptables 恢复快照与认证文件仍然存在（约 ${formatByteSize(runtimeBytes)}）。可以先执行 restore 关闭临时通道并还原 iptables 快照，正常情况下不需要重启手机。",
                             style = MaterialTheme.typography.bodyMedium,
                             color = scheme.onSurfaceVariant,
                         )
@@ -421,7 +436,7 @@ private fun RestoreSheet(
                     else -> {
                         Text("系统已是干净状态", style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
                         Text(
-                            "当前没有检测到 Root 权限，也没有标准方案留下的临时通道、iptables 快照或运行文件。系统不需要 restore，也不必为了恢复而重启。",
+                            "当前没有检测到 Root 权限，也没有标准方案留下的临时通道或 iptables 快照残留。系统不需要 restore，也不必为了恢复而重启。",
                             style = MaterialTheme.typography.bodyMedium,
                             color = scheme.onSurfaceVariant,
                         )
@@ -504,7 +519,7 @@ private fun RestoreSheet(
                             height = 52.dp,
                         )
                     }
-                    if (canRunRestore) {
+                    if (canRunRestore && check.runtimePresent) {
                         Spacer(Modifier.height(4.dp))
                         TextButton(onClick = { hideThen(onRunRestore) }, modifier = Modifier.fillMaxWidth()) {
                             Text(
@@ -513,12 +528,33 @@ private fun RestoreSheet(
                                 color = scheme.onSurfaceVariant,
                             )
                         }
-                    } else {
+                    } else if (!canRunRestore) {
                         Spacer(Modifier.height(4.dp))
                         Text(
                             "Shizuku / Shevery 未连接：可直接重启手机彻底恢复，无需先执行 restore。",
                             style = MaterialTheme.typography.bodySmall,
                             color = scheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                check.stage0Orphan -> {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        PillButton(
+                            text = "取消",
+                            onClick = { hideThen(onDismiss) },
+                            modifier = Modifier.weight(1f),
+                            container = scheme.surfaceContainerHighest,
+                            contentColor = scheme.onSurface,
+                            height = 52.dp,
+                        )
+                        PillButton(
+                            text = "重启手机恢复",
+                            icon = Icons.Rounded.RestartAlt,
+                            onClick = { confirmReboot = true },
+                            modifier = Modifier.weight(1.5f),
+                            container = scheme.primary,
+                            contentColor = scheme.onPrimary,
+                            height = 52.dp,
                         )
                     }
                 }
@@ -946,8 +982,9 @@ private fun DwSnackbar(data: SnackbarData) {
     val okWords = listOf("成功", "已复制", "已重启", "已连接", "已获取", "完成", "就绪", "已校验", "已部署", "已删除", "已恢复", "已保存", "已释放", "已开启", "已关闭", "已隐藏", "已清理", "已注册", "已允许", "已撤销")
     val warnWords = listOf("请", "需要", "先", "稍候", "建议", "注意", "只能", "取消", "未")
     val (label, accent, icon) = when {
+        message.contains("正在") && !message.contains("成功") && !message.contains("失败") ->
+            Triple("处理中", status.info, Icons.Rounded.Info)
         errorWords.any { message.contains(it) } -> Triple("操作未完成", status.error, Icons.Rounded.ErrorOutline)
-        message.contains("正在") && !message.contains("成功") -> Triple("处理中", status.info, Icons.Rounded.Info)
         okWords.any { message.contains(it) } -> Triple("操作成功", status.ok, Icons.Rounded.CheckCircle)
         warnWords.any { message.contains(it) } -> Triple("请注意", status.warn, Icons.Rounded.WarningAmber)
         else -> Triple("提示", status.info, Icons.Rounded.Info)

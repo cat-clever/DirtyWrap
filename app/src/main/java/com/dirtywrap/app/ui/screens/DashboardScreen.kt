@@ -231,7 +231,7 @@ private fun HeroCard(
         rootSession -> "ROOT 会话进行中"
         working -> "正在执行 · ${s.action?.short ?: "一键提权"}"
         s.phase == SessionPhase.FAILED -> "操作未完成"
-        state.root.available -> "ROOT 已就绪 · 本机 su"
+        state.root.available -> if (state.root.viaLocalSu) "ROOT 已就绪 · 本机 su" else "ROOT 已就绪 · Shell 通道"
         s.phase == SessionPhase.SUCCESS -> "操作完成"
         s.phase == SessionPhase.STOPPED -> "已停止"
         !state.shell.ready -> "等待连接运行通道"
@@ -356,7 +356,12 @@ private fun ChannelStrip(state: UiState, onConnect: () -> Unit) {
         localRoot && !shell.ready ->
             Triple("Root 已生效", status.ok, "App 直连本机 su · 已脱离 Shizuku / ADB")
         localRoot && shell.ready ->
-            Triple("已连接", status.ok, "Root 已生效 · 本机 su 直连（Shizuku 在线）")
+            Triple(
+                "已连接",
+                status.ok,
+                if (state.root.viaLocalSu) "Root 已生效 · 本机 su 直连（Shizuku 在线）"
+                else "Root 已生效 · 经 Shizuku 通道（${shell.uidLabel}）",
+            )
         shell.ready -> Triple("已连接", status.ok, "Shizuku 服务在线 · 命令身份：${shell.uidLabel}")
         shell.binding -> Triple("待授权", status.warn, "已发现 Shizuku 服务，点击授予 shell 权限")
         else -> Triple("未连接", MaterialTheme.colorScheme.onSurfaceVariant, "未发现运行中的 Shizuku/Shevery 服务")
