@@ -727,7 +727,14 @@ fun DashboardScreen(
         }
         item { ChainCard(state.chain, state.session, skippedStage0 = skippedStage0, rootAvailable = state.root.available) }
         item {
-            SectionLabel("运行环境", trailing = if (state.device.source == "shell") "shell 实测" else "本地读取")
+            SectionLabel(
+                "运行环境",
+                trailing = when (state.device.source) {
+                    "shell" -> "shell 实测"
+                    "su" -> "本机 su 实测"
+                    else -> "本地读取"
+                },
+            )
         }
         item { EnvironmentChips(state) }
         item {

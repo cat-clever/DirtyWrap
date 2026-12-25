@@ -92,7 +92,7 @@ private fun checks(d: DeviceInfo): List<CheckItem> = listOf(
         detail = when (d.ktlsLoaded) {
             true -> "内核已启用 tls (kTLS)"
             false -> "未检测到 tls (kTLS) 模块或内置支持"
-            null -> if (d.source == "shell") "权限受限，无法从 shell 探测 kTLS" else "连接 Shell 通道后检测"
+            null -> if (d.source != "local") "权限受限，无法探测 kTLS" else "连接 Shell 通道或获取 Root 后检测"
         },
         state = when (d.ktlsLoaded) {
             true -> CheckState.OK
@@ -301,7 +301,7 @@ fun DeviceScreen(
                 onCheck = onCheckRoot,
             )
         }
-        if (!state.shell.ready) {
+        if (!state.shell.ready && !state.root.available) {
             item {
                 DwCard(
                     contentPadding = PaddingValues(16.dp),
@@ -386,9 +386,16 @@ fun DeviceScreen(
             DwCard(contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp)) {
                 KeyValueRow("SELinux", when (d.selinuxEnforcing) { true -> "Enforcing (1)"; false -> "Permissive (0)"; null -> "未知" }, mono = true, valueColor = when (d.selinuxEnforcing) { true -> status.ok; false -> status.warn; null -> null })
                 KeyValueRow("进程上下文", d.selinuxContext ?: "—", mono = true)
-                KeyValueRow("shell id", d.uidLine.ifEmpty { "—" }, mono = true)
+                KeyValueRow(if (d.source == "su") "su id" else "shell id", d.uidLine.ifEmpty { "—" }, mono = true)
                 KeyValueRow("kTLS", when (d.ktlsLoaded) { true -> "已加载 (tls)"; false -> "未加载"; null -> "未知" })
-                KeyValueRow("数据来源", if (d.source == "shell") "Shell 实测 · ${state.shell.uidLabel}" else "应用本地读取")
+                KeyValueRow(
+                    "数据来源",
+                    when (d.source) {
+                        "shell" -> "Shell 实测 · ${state.shell.uidLabel}"
+                        "su" -> "本机 su 实测 · uid 0 (root)"
+                        else -> "应用本地读取"
+                    },
+                )
                 KeyValueRow("内核页", "${d.pageSize} bytes")
             }
         }
@@ -396,7 +403,7 @@ fun DeviceScreen(
         item {
             DwCard(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
                 if (d.paths.isEmpty()) {
-                    Text("连接 Shell 通道并刷新体检后，将逐一核对 Stage 0 / Stage 1 的覆写与落点路径。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("连接 Shell 通道或获取 Root 后刷新体检，将逐一核对 Stage 0 / Stage 1 的覆写与落点路径。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else {
                     d.paths.forEach { p ->
                         Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {

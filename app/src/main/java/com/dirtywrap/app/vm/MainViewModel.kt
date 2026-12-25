@@ -151,15 +151,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val logId = AtomicLong(0L)
     private val scanInProgress = AtomicBoolean(false)
     private val rootCheckInProgress = AtomicBoolean(false)
+    private val rootCheckPending = AtomicBoolean(false)
+    private val rootCheckPendingAnnounce = AtomicBoolean(false)
     private val localSuConfirmed = AtomicBoolean(false)
     private val outputStreamOpened = AtomicBoolean(false)
     private val deploymentChecking = AtomicBoolean(false)
+    private val deploymentRefreshPending = AtomicBoolean(false)
     private val rootManagerLoading = AtomicBoolean(false)
     private val rootManagerRefreshPending = AtomicBoolean(false)
     private val rootManagerActivating = AtomicBoolean(false)
     private val restartingApp = AtomicBoolean(false)
     private val inputMutex = Mutex()
     private val rootCheckMutex = Mutex()
+    private val deploymentMutex = Mutex()
 
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -170,6 +174,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var stopRequested = false
     @Volatile
     private var interactiveCommandSent = false
+    @Volatile
+    private var sawProcessOutput = false
     /** 当前会话是否属于「一键提权」自动流程（full → stage1 → 打开 Root shell） */
     @Volatile
     private var oneClickFlow = false
@@ -242,7 +248,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch(Dispatchers.IO) {
             val local = runCatching { DeviceInspector.localSnapshot() }.getOrDefault(DeviceInfo())
-            _state.update { if (it.device.source == "shell") it else it.copy(device = local) }
+            _state.update { if (it.device.source != "local") it else it.copy(device = local) }
             refreshShell()
             if (backend.ready()) {
                 scanDevice()
@@ -333,22 +339,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         PayloadDeployment(checked = true, error = "读取部署状态失败：${t.javaClass.simpleName} ${t.message ?: ""}")
     }
 
-    /** 重新检查内置二进制、应用专属日志与运行目录残留（只读，防并发重复执行） */
-    fun refreshDeployment() {
+    /** 串行化的只读部署/残留检测：供 refreshDeployment 与 requestRestoreCheck 共用，避免互相覆盖 */
+    private suspend fun runFreshDeploymentInspect(): PayloadDeployment = deploymentMutex.withLock {
         if (!_state.value.shell.ready) {
-            _state.update { it.copy(deployment = PayloadDeployment(checked = false)) }
+            val empty = PayloadDeployment(checked = false)
+            _state.update { it.copy(deployment = empty) }
+            return@withLock empty
+        }
+        _state.update { it.copy(deployment = it.deployment.copy(checking = true, error = null)) }
+        try {
+            val result = inspectDeploymentSafely()
+            val finalState = if (_state.value.shell.ready) {
+                result.copy(checking = false)
+            } else {
+                PayloadDeployment(checked = false)
+            }
+            _state.update { it.copy(deployment = finalState) }
+            finalState
+        } finally {
+            _state.update { if (it.deployment.checking) it.copy(deployment = it.deployment.copy(checking = false)) else it }
+        }
+    }
+
+    /** 重新检查内置二进制、应用专属日志与运行目录残留（只读，并发时合并补刷） */
+    fun refreshDeployment() {
+        if (!deploymentChecking.compareAndSet(false, true)) {
+            deploymentRefreshPending.set(true)
             return
         }
-        if (!deploymentChecking.compareAndSet(false, true)) return
-        _state.update { it.copy(deployment = it.deployment.copy(checking = true, error = null)) }
         viewModelScope.launch(Dispatchers.IO) {
+            var rerun = false
             try {
-                val result = inspectDeploymentSafely()
-                _state.update { it.copy(deployment = result.copy(checking = false)) }
+                runFreshDeploymentInspect()
             } finally {
-                _state.update { if (it.deployment.checking) it.copy(deployment = it.deployment.copy(checking = false)) else it }
                 deploymentChecking.set(false)
+                rerun = deploymentRefreshPending.getAndSet(false)
             }
+            if (rerun) refreshDeployment()
         }
     }
 
@@ -435,12 +462,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 refreshShell()
                 val base = runCatching { DeviceInspector.localSnapshot() }.getOrDefault(DeviceInfo())
-                val full = if (_state.value.shell.ready) {
-                    runCatching { DeviceInspector.shellSnapshot(backend, base) }.getOrElse { t ->
-                        base.copy(error = t.message ?: "shell 读取异常")
-                    }
-                } else {
-                    base
+                val full = when {
+                    _state.value.shell.ready ->
+                        runCatching { DeviceInspector.shellSnapshot(backend, base, source = "shell") }.getOrElse { t ->
+                            base.copy(error = t.message ?: "shell 读取异常")
+                        }
+                    _state.value.root.available || localSuConfirmed.get() ->
+                        runCatching { DeviceInspector.shellSnapshot(localSu, base, source = "su") }.getOrElse { t ->
+                            base.copy(error = t.message ?: "su 读取异常")
+                        }
+                    else -> base
                 }
                 _state.update { it.copy(device = full, scanning = false, lastScanAt = System.currentTimeMillis()) }
                 val k = full.kernel
@@ -453,7 +484,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 full.kernel.kmi?.let {
                     appendLog("[体检] 匹配 KMI: $it${if (k.kmiGuessed) "（启发式推断）" else ""}", LogLevel.INFO)
                 }
-                // 体检顺带刷新 root 实测状态（若正在进行则跳过）
+                // 体检顺带刷新 root 实测状态（并发时通过 pending 补刷）
                 checkRoot(announce = false)
             } finally {
                 _state.update { if (it.scanning) it.copy(scanning = false) else it }
@@ -467,18 +498,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /**
      * 实时检测设备当前是否已获取 root：优先让 App 进程直接执行本机 /system/bin/su（不嵌套调用 su），
      * 本机 su 不可用且 shell 通道在线时再通过 Shizuku/Shevery 普通 sh 执行 RootInspector.SCRIPT。
-     * 只读探测，不修改系统状态。
+     * 只读探测，不修改系统状态；并发调用时置 pending 并在当前检测结束后自动补刷一次。
      *
      * @param announce true = 用户手动触发，结果写入日志并弹 toast；false = 自动静默刷新
      */
     fun checkRoot(announce: Boolean = true) {
-        if (!rootCheckInProgress.compareAndSet(false, true)) return
+        if (!rootCheckInProgress.compareAndSet(false, true)) {
+            if (announce) rootCheckPendingAnnounce.set(true)
+            rootCheckPending.set(true)
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
+            var rerun = false
+            var rerunAnnounce = false
             try {
                 runFreshRootCheck(announce)
             } finally {
                 rootCheckInProgress.set(false)
+                rerun = rootCheckPending.getAndSet(false)
+                rerunAnnounce = rootCheckPendingAnnounce.getAndSet(false)
             }
+            if (rerun) checkRoot(announce = rerunAnnounce)
         }
     }
 
@@ -556,6 +596,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // 自动检测从「未获取」变为「已获取」时记一条日志（例如刚跑完 Stage 1）
                 appendLog("[Root 检测] $summary", LogLevel.SUCCESS)
             }
+            // 无 Shizuku 时通过本机 su 确认 Root 后，若设备页仍停留在本地快照，自动补一次完整体检
+            if (finalStatus.available && !_state.value.shell.ready && _state.value.device.source == "local") {
+                scanDevice()
+            }
             finalStatus
         } finally {
             _state.update { if (it.root.checking) it.copy(root = it.root.copy(checking = false)) else it }
@@ -622,18 +666,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             val shellReady = _state.value.shell.ready
             val dep: PayloadDeployment? = if (shellReady) {
-                _state.update { it.copy(deployment = it.deployment.copy(checking = true, error = null)) }
-                val inspected = withTimeoutOrNull(15_000L) { inspectDeploymentSafely() }
-                _state.update {
-                    it.copy(
-                        deployment = (inspected ?: it.deployment.copy(error = "读取运行残留超时")).copy(checking = false),
-                    )
+                val inspected = withTimeoutOrNull(15_000L) { runFreshDeploymentInspect() }
+                if (inspected == null) {
+                    _state.update { it.copy(deployment = it.deployment.copy(checking = false, error = "读取运行残留超时")) }
                 }
                 inspected
             } else {
-                _state.update {
-                    it.copy(deployment = it.deployment.copy(checked = false, checking = false, error = null))
-                }
+                runFreshDeploymentInspect()
                 null
             }
             if (!_state.value.restoreCheck.visible) return@launch
@@ -805,6 +844,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         stage0FailedInSession = false
         stopRequested = false
         interactiveCommandSent = false
+        sawProcessOutput = false
         outputStreamOpened.set(false)
         _state.update {
             val keepRootProgress = action == ExploitAction.ROOT_SU
@@ -1009,16 +1049,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun handleProcessLine(raw: String, action: ExploitAction) {
         val line = stripAnsi(raw).trimEnd('\r')
         if (line.isEmpty()) return
+        sawProcessOutput = true
         val level = classify(line)
         appendLog(line, level)
         val lower = line.lowercase()
-        // 上游 full 在 Stage 0 建链失败时会打印 "[-] stage 0 (netd shell) failed" 并以非零退出；
-        // 这是「一键提权」自动回退 Stage 1 的触发信号（兼容不同措辞的失败描述）。
+        // 上游 full 在 Stage 0 建链失败时会打印 "[-] listener did not come up" / "[-] stage 0 (netd shell) failed" 等；
+        // 明确命中 Stage 0 失败特征时标记 stage0FailedInSession。
         val mentionsStage0 = lower.contains("stage 0") || lower.contains("stage0")
         val stage0Bad = lower.contains("fail") || lower.contains("not come up") ||
             lower.contains("timed out") || lower.contains("timeout") ||
             lower.contains("unavailable") || lower.contains("unsupported") || lower.contains("not supported")
-        if (action == ExploitAction.FULL && mentionsStage0 && stage0Bad) {
+        val explicitStage0Fail = (mentionsStage0 && stage0Bad) ||
+            lower.contains("listener did not come up") ||
+            (lower.contains("netd") && stage0Bad)
+        if (action == ExploitAction.FULL && explicitStage0Fail) {
             stage0FailedInSession = true
         }
         if (level == LogLevel.ERROR) return
@@ -1115,13 +1159,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             exit == 0 -> SessionPhase.SUCCESS
             else -> SessionPhase.FAILED
         }
-        // 一键提权：上游 full 因本机不支持 Stage 0 失败时，自动改用 Stage 1 继续；用户主动停止则不回退。
-        // 除了识别上游 "stage 0 ... failed" 字样外，只要失败时 Stage 0 尚未建链、Stage 1 也尚未开始
-        // （chain.stage0 == false && chain.bridge == false），同样判定为标准方案不可用。
+        // 一键提权：区分「明确命中 Stage 0 失败特征」与「有正常输出且非信号终止的早期失败」，
+        // 避免把进程被杀（exit >= 126）、无输出崩溃、binder 断开等异常误判为「Stage 0 不兼容」。
         val chainNow = _state.value.chain
-        val stage0Unavailable = stage0FailedInSession || (!chainNow.stage0 && !chainNow.bridge)
+        val confirmedStage0Fail = stage0FailedInSession
+        val ambiguousEarlyExit = !confirmedStage0Fail && !chainNow.stage0 && !chainNow.bridge &&
+            sawProcessOutput && exit != null && exit in 1..125
         val fallbackToStage1 = autoFlow && action == ExploitAction.FULL && phase == SessionPhase.FAILED &&
-            stage0Unavailable && !stopRequested && error == null && _state.value.shell.ready
+            (confirmedStage0Fail || ambiguousEarlyExit) && !stopRequested && error == null && _state.value.shell.ready
         _state.update {
             it.copy(
                 session = current.copy(phase = phase, exitCode = exit, finishedAt = System.currentTimeMillis()),
@@ -1163,11 +1208,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             else -> Unit
         }
 
-        // ① Stage 0 不可用 → 自动回退 Stage 1（同一键流程内无缝继续）
+        // ① Stage 0 失败或早期未完成 → 自动回退 Stage 1（按是否命中 Stage 0 特征给出准确文案）
         if (fallbackToStage1) {
-            appendLog("↻ 标准方案（Stage 0）在本机不可用，正在自动切换备用方案（Stage 1）继续提权，无需你手动操作…", LogLevel.WARN)
-            appendLog("ℹ 这是正常的兼容切换，上面的失败不影响后续步骤，请保持解锁。", LogLevel.INFO)
-            _state.update { it.copy(toast = "标准方案不适用，已自动切换备用方案继续提权", oneClickActive = true, stage0Skipped = true) }
+            if (confirmedStage0Fail) {
+                appendLog("↻ 标准方案（Stage 0）在本机不可用，正在自动切换备用方案（Stage 1）继续提权，无需你手动操作…", LogLevel.WARN)
+                appendLog("ℹ 这是正常的兼容切换，上面的失败不影响后续步骤，请保持解锁。", LogLevel.INFO)
+                _state.update { it.copy(toast = "标准方案不适用，已自动切换备用方案继续提权", oneClickActive = true, stage0Skipped = true) }
+            } else {
+                appendLog("↻ 标准方案未能完成（exit ${exit ?: "?"}），正在尝试改用备用方案（Stage 1）继续；上方日志保留了原始输出。", LogLevel.WARN)
+                _state.update { it.copy(toast = "标准方案未完成，正在尝试备用方案继续提权", oneClickActive = true, stage0Skipped = true) }
+            }
             startSession(ExploitAction.STAGE1, oneClick = true, stage0Skipped = true)
             return
         }

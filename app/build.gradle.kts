@@ -1,9 +1,26 @@
+import java.security.MessageDigest
 import java.util.Properties
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+val dwrootBinaryFile = file("src/main/jniLibs/arm64-v8a/libdwroot.so")
+val dwrootExpectedSha256: String = if (dwrootBinaryFile.isFile) {
+    val md = MessageDigest.getInstance("SHA-256")
+    dwrootBinaryFile.inputStream().use { input ->
+        val buf = ByteArray(64 * 1024)
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            md.update(buf, 0, n)
+        }
+    }
+    md.digest().joinToString("") { "%02x".format(it) }
+} else {
+    ""
 }
 
 val keystorePropsFile = rootProject.file("keystore.properties")
@@ -39,8 +56,10 @@ android {
         applicationId = "com.dirtywrap.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = 4
+        versionName = "1.0.3"
+
+        buildConfigField("String", "DWROOT_SHA256", "\"$dwrootExpectedSha256\"")
 
         ndk {
             abiFilters += "arm64-v8a"

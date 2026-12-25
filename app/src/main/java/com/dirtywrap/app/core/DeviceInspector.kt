@@ -57,10 +57,10 @@ object DeviceInspector {
     private val fieldRegex = Regex("""^@@([A-Z]+)=(.*)$""")
 
     /**
-     * 通过 shell 通道获取完整信息。
-     * shell 身份是 uid 2000 / u:r:shell:s0，也是 DirtyWrap 二进制要求的启动身份。
+     * 通过 shell 或本机 su 通道获取完整信息。
+     * shell 身份是 uid 2000 / u:r:shell:s0；Root 生效且脱离 Shizuku 后可通过 localSu 直连采集。
      */
-    suspend fun shellSnapshot(backend: ShellBackend, base: DeviceInfo): DeviceInfo {
+    suspend fun shellSnapshot(backend: ShellBackend, base: DeviceInfo, source: String = "shell"): DeviceInfo {
         val script = buildString {
             append("echo \"@@KERNEL=$(uname -r)\"")
             append("; echo \"@@MODEL=$(getprop ro.product.model)\"")
@@ -126,7 +126,7 @@ object DeviceInspector {
             uidLine = map["ID"] ?: "",
             ktlsLoaded = map["KTLS"]?.toIntOrNull()?.let { it > 0 },
             paths = KEY_PATHS.map { (path, role) -> PathCheck(path, role, found.contains(path)) },
-            source = "shell",
+            source = source,
             error = null,
         )
     }
