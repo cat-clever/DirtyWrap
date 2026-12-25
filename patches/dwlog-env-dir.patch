@@ -1,0 +1,78 @@
+diff --git a/src/dw_log.c b/src/dw_log.c
+index abc2d6d..c40372b 100644
+--- a/src/dw_log.c
++++ b/src/dw_log.c
+@@ -397,25 +397,39 @@ void dw_log_init(int argc, char **argv) {
+ 
+     char exe[PATH_MAX];
+     char dir[PATH_MAX];
+-    ssize_t r = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+-    if (r > 0) {
+-        exe[r] = '\0';
+-    } else if (argv && argv[0] && argv[0][0]) {
+-        snprintf(exe, sizeof(exe), "%s", argv[0]);
++    /* Host (e.g. the DirtyWrap Android app) can redirect logs to a directory
++     * it owns, such as its app-specific external files dir, so the logs are
++     * removed together with the app on uninstall. Without DW_LOG_DIR the
++     * original behaviour (next to the executable) is preserved. */
++    const char *env_dir = getenv("DW_LOG_DIR");
++    if (env_dir && env_dir[0]) {
++        snprintf(dir, sizeof(dir), "%s", env_dir);
++        size_t dlen = strlen(dir);
++        while (dlen > 1 && dir[dlen - 1] == '/') dir[--dlen] = '\0';
++        if (mkdir(dir, 0750) != 0 && errno != EEXIST) {
++            /* Let try_open_log() below report the precise open error. */
++        }
+     } else {
+-        exe[0] = '\0';
+-    }
++        ssize_t r = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
++        if (r > 0) {
++            exe[r] = '\0';
++        } else if (argv && argv[0] && argv[0][0]) {
++            snprintf(exe, sizeof(exe), "%s", argv[0]);
++        } else {
++            exe[0] = '\0';
++        }
+ 
+-    char *slash = strrchr(exe, '/');
+-    if (slash && slash != exe) {
+-        size_t dlen = (size_t)(slash - exe);
+-        if (dlen >= sizeof(dir)) dlen = sizeof(dir) - 1;
+-        memcpy(dir, exe, dlen);
+-        dir[dlen] = '\0';
+-    } else if (slash == exe) {
+-        snprintf(dir, sizeof(dir), "/");
+-    } else if (!getcwd(dir, sizeof(dir))) {
+-        snprintf(dir, sizeof(dir), ".");
++        char *slash = strrchr(exe, '/');
++        if (slash && slash != exe) {
++            size_t dlen = (size_t)(slash - exe);
++            if (dlen >= sizeof(dir)) dlen = sizeof(dir) - 1;
++            memcpy(dir, exe, dlen);
++            dir[dlen] = '\0';
++        } else if (slash == exe) {
++            snprintf(dir, sizeof(dir), "/");
++        } else if (!getcwd(dir, sizeof(dir))) {
++            snprintf(dir, sizeof(dir), ".");
++        }
+     }
+ 
+     struct timeval tv;
+diff --git a/src/dw_log.h b/src/dw_log.h
+index eb54efd..36e6935 100644
+--- a/src/dw_log.h
++++ b/src/dw_log.h
+@@ -5,8 +5,10 @@
+ #include <stdarg.h>
+ #include <stdio.h>
+ 
+-/* Open a new dirtywrap_<timestamp>.log in the executable's directory and
+- * mirror all wrapped stdout/stderr output to both the console and the file. */
++/* Open a new dirtywrap_<timestamp>.log in the directory named by the
++ * DW_LOG_DIR environment variable (falling back to the executable's own
++ * directory when it is unset/empty) and mirror all wrapped stdout/stderr
++ * output to both the console and the file. */
+ void dw_log_init(int argc, char **argv);
+ void dw_log_close(int exit_code);
+ 
