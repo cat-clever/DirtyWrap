@@ -4,9 +4,6 @@ import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.security.MessageDigest
-
-data class PayloadMeta(val size: Long, val sha256: String)
 
 data class DeployResult(val ok: Boolean, val message: String, val freshlyDeployed: Boolean)
 
@@ -30,7 +27,6 @@ class PayloadStore(private val appContext: Context) {
 
         /** 上游二进制运行时目录（快照、bootstrap、ksud 等），由内核模块固定引用 */
         const val RUNTIME_DIR = "/data/local/tmp/dwroot"
-        private const val BUFFER_SIZE = 64 * 1024
     }
 
     val nativeDirPath: String
@@ -43,36 +39,6 @@ class PayloadStore(private val appContext: Context) {
     /** 应用专属外部日志目录；卸载 App 时系统会连同 Android/data/<pkg> 一并删除 */
     val logDir: File?
         get() = appContext.getExternalFilesDir("logs")
-
-    @Volatile
-    private var cachedMeta: PayloadMeta? = null
-
-    private fun sha256Of(file: File): PayloadMeta {
-        val digest = MessageDigest.getInstance("SHA-256")
-        var total = 0L
-        val buf = ByteArray(BUFFER_SIZE)
-        file.inputStream().use { input ->
-            while (true) {
-                val read = input.read(buf)
-                if (read <= 0) break
-                digest.update(buf, 0, read)
-                total += read
-            }
-        }
-        val hex = digest.digest().joinToString("") { "%02x".format(it) }
-        return PayloadMeta(total, hex)
-    }
-
-    /** 内置二进制的元信息（大小 + SHA-256），来源是 APK 安装时释放到 nativeLibraryDir 的文件 */
-    fun meta(): PayloadMeta {
-        cachedMeta?.let { return it }
-        return synchronized(this) {
-            cachedMeta?.let { return@synchronized it }
-            val file = File(binPath)
-            check(file.isFile) { "内置二进制缺失：$binPath" }
-            sha256Of(file).also { cachedMeta = it }
-        }
-    }
 
     /** 创建应用专属日志目录，返回绝对路径供 DW_LOG_DIR 使用；外部存储不可用时返回 null */
     fun ensureLogDir(): File? {
@@ -172,45 +138,4 @@ class PayloadStore(private val appContext: Context) {
             runtimeBytes = map["RUNTIME_BYTES"]?.toLongOrNull() ?: 0L,
         )
     }
-
-    /**
-     * 清理 App 可安全删除的残留：
-     *  - 应用专属日志目录中的全部日志（随后由 ensureLogDir 在下次运行时重建）
-     *  - 旧版遗留的 /data/local/tmp/dwroot_app
-     *  - includeRuntime=true 时同时删除上游运行目录 /data/local/tmp/dwroot
-     * 内置二进制位于应用安装目录，由系统在卸载时自动删除，这里不会也不能删除它。
-     */
-    suspend fun deleteDeployed(backend: ShellBackend, log: (String, LogLevel) -> Unit, includeRuntime: Boolean = true): Pair<Boolean, String> =
-        withContext(Dispatchers.IO) {
-            val dir = logDir
-            var logsDeleted = 0
-            if (dir != null && dir.exists()) {
-                log("清理应用专属日志 → ${dir.absolutePath}", LogLevel.INFO)
-                dir.listFiles().orEmpty().forEach { child ->
-                    if (runCatching { child.deleteRecursively() }.getOrDefault(false)) logsDeleted++
-                }
-                runCatching { dir.delete() }
-                val remain = dir.listFiles().orEmpty()
-                if (remain.isNotEmpty()) {
-                    log("日志清理未完成，仍残留 ${remain.size} 个文件", LogLevel.WARN)
-                    return@withContext false to "日志清理未完成"
-                }
-            }
-
-            val targets = if (includeRuntime) "'$LEGACY_DIR' '$RUNTIME_DIR'" else "'$LEGACY_DIR'"
-            log("清理上游运行文件 → $LEGACY_DIR" + if (includeRuntime) " 与 $RUNTIME_DIR" else "", LogLevel.INFO)
-            val res = backend.exec("rm -rf $targets", 20_000L)
-            if (res.exitCode != 0 || res.timedOut) {
-                val detail = res.stderr.trim().ifEmpty { if (res.timedOut) "命令超时" else "exit ${res.exitCode}" }
-                log("清理失败: $detail", LogLevel.ERROR)
-                return@withContext false to "清理失败"
-            }
-            val remain = backend.exec("ls -d $targets 2>/dev/null; true").stdout.trim()
-            if (remain.isNotEmpty()) {
-                log("清理未完成，仍存在: ${remain.lines().joinToString("、")}", LogLevel.WARN)
-                return@withContext false to "清理未完成"
-            }
-            log("已清理 $logsDeleted 个日志文件与上游运行残留；内置二进制由系统随 App 卸载删除", LogLevel.SUCCESS)
-            true to "已清理日志与运行残留"
-        }
 }

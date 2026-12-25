@@ -19,7 +19,6 @@ import com.dirtywrap.app.core.KsuNative
 import com.dirtywrap.app.core.LocalSuBackend
 import com.dirtywrap.app.core.ManagedApp
 import com.dirtywrap.app.core.PayloadDeployment
-import com.dirtywrap.app.core.PayloadMeta
 import com.dirtywrap.app.core.PayloadStore
 import com.dirtywrap.app.core.RestoreDialogState
 import com.dirtywrap.app.core.RootInspector
@@ -76,7 +75,6 @@ data class UiState(
     val themeMode: ThemeMode = ThemeMode.DARK,
     val dynamicColor: Boolean = false,
     val keepScreenOn: Boolean = true,
-    val payload: PayloadMeta? = null,
     /** 部署目录与上游运行目录的当前状态（更多 → 本地部署） */
     val deployment: PayloadDeployment = PayloadDeployment(),
     /** 「恢复系统状态」确认弹层：检测中 / 需重启 / 可 restore / 已干净 / 无法判断 */
@@ -157,6 +155,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val outputStreamOpened = AtomicBoolean(false)
     private val deploymentChecking = AtomicBoolean(false)
     private val rootManagerLoading = AtomicBoolean(false)
+    private val rootManagerRefreshPending = AtomicBoolean(false)
     private val rootManagerActivating = AtomicBoolean(false)
     private val restartingApp = AtomicBoolean(false)
     private val inputMutex = Mutex()
@@ -1228,11 +1227,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val uidLabel = root.uidLine?.takeIf { it.isNotBlank() } ?: "uid=0(root)"
             appendLog("✓ Root 权限已确认：$uidLabel · SELinux ${root.selinuxLabel}", LogLevel.SUCCESS)
             appendLog("✓ 正在打开 Root shell…（输入 exit 或点停止按钮结束）", LogLevel.SUCCESS)
-            _state.update { it.copy(toast = "提权成功，正在打开 Root shell", oneClickActive = false) }
-            oneClickFlow = false
+            _state.update { it.copy(toast = "提权成功，正在打开 Root shell") }
             delay(350)
-            if (stopRequested) return
-            if (_state.value.session.busy) return
+            if (cancelled() || _state.value.session.busy) {
+                oneClickFlow = false
+                _state.update { it.copy(oneClickActive = false) }
+                return
+            }
+            oneClickFlow = false
             startSession(ExploitAction.ROOT_SU, oneClick = false)
         } else {
             appendLog("⚠ 提权步骤已执行完成，但 Root 检测未通过：${root.detail ?: "未获取 root"}", LogLevel.WARN)
@@ -1307,7 +1309,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
-        val interactive = current.action?.interactive == true
+        val interactive = current.canInput
         viewModelScope.launch(Dispatchers.IO) {
             if (interactive) {
                 inputMutex.withLock {
@@ -1332,30 +1334,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // ───────────────────────── Root 管理（KernelSU 动态管理器） ─────────────────────────
 
     /**
-     * 刷新 Root 管理页：读取当前进程是否已加载 ksu_driver、已安装应用、授权/隐藏列表与特性开关。
-     * 未激活时不会抛出错误，只更新为 active=false（若之前注册过则提示重启应用）。
+     * 刷新 Root 管理页：在 IO 线程读取当前进程是否已加载 ksu_driver、已安装应用、授权/隐藏列表与特性开关。
+     * 刷新期间若收到新请求，会置 pending 并在本轮结束后自动补刷，避免连续切换开关时旧快照覆盖新状态。
      */
     fun refreshRootManager() {
-        val info = KsuNative.info()
-        if (info == null) {
-            val registered = prefs.getBoolean(KEY_KSU_REGISTERED, false)
-            _state.update {
-                it.copy(
-                    rootManager = it.rootManager.copy(
-                        active = false,
-                        loading = false,
-                        registered = registered,
-                        needRestart = registered,
-                        kernelLabel = null,
-                    ),
-                )
-            }
+        if (!rootManagerLoading.compareAndSet(false, true)) {
+            rootManagerRefreshPending.set(true)
             return
         }
-        if (!rootManagerLoading.compareAndSet(false, true)) return
-        _state.update { it.copy(rootManager = it.rootManager.copy(loading = true, error = null)) }
         viewModelScope.launch(Dispatchers.IO) {
+            var rerun = false
             try {
+                val info = KsuNative.info()
+                if (info == null) {
+                    val registered = prefs.getBoolean(KEY_KSU_REGISTERED, false)
+                    _state.update {
+                        it.copy(
+                            rootManager = it.rootManager.copy(
+                                active = false,
+                                loading = false,
+                                registered = registered,
+                                needRestart = registered,
+                                kernelLabel = null,
+                            ),
+                        )
+                    }
+                    return@launch
+                }
+                _state.update { it.copy(rootManager = it.rootManager.copy(loading = true, error = null)) }
                 val app = getApplication<Application>()
                 val pm = app.packageManager
                 val selfPkg = app.packageName
@@ -1384,7 +1390,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val feats = KsuFeatureIds.STEALTH_IDS.mapNotNull { id ->
                     KsuNative.getFeature(id)?.takeIf { it.supported }?.let { id to it }
                 }.toMap()
-                val label = "%d.%d.%d · uapi %d".format(
+                val label = String.format(
+                    Locale.US,
+                    "%d.%d.%d · uapi %d",
                     info.version / 10000, info.version / 100 % 100, info.version % 100, info.uapi,
                 )
                 _state.update { st ->
@@ -1410,7 +1418,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } finally {
                 rootManagerLoading.set(false)
+                rerun = rootManagerRefreshPending.getAndSet(false)
             }
+            if (rerun) refreshRootManager()
         }
     }
 
@@ -1509,6 +1519,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (prefs.getString(KEY_TAB, null) != name) prefs.edit().putString(KEY_TAB, name).apply()
     }
 
+    /**
+     * 对目标应用及同 UID 下已存在内核 profile 的兄弟包同步写入配置，
+     * 避免 sharedUserId 应用从另一个包名取消隐藏或撤销授权时旧包名残留生效。
+     */
+    private fun setUidProfileSync(target: ManagedApp, allowSu: Boolean, hide: Boolean): Int {
+        var rc = KsuNative.setAppProfile(target.packageName, target.uid, allowSu = allowSu, hide = hide)
+        if (rc != 0) return rc
+        val siblings = _state.value.rootManager.apps
+            .asSequence()
+            .filter { it.uid == target.uid && it.packageName != target.packageName }
+            .map { it.packageName }
+            .toList()
+        for (pkg in siblings) {
+            val existing = KsuNative.getAppProfile(pkg, target.uid)
+            if (existing != null && existing.exists) {
+                val sibRc = KsuNative.setAppProfile(pkg, target.uid, allowSu = allowSu, hide = hide)
+                if (sibRc != 0 && rc == 0) rc = sibRc
+            }
+        }
+        return rc
+    }
+
     /** 切换某应用的 Root 授权（allow_su）。授权时自动取消隐藏标记。 */
     fun toggleRootGrant(target: ManagedApp) {
         val rm = _state.value.rootManager
@@ -1520,13 +1552,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val grant = target.uid !in rm.grants
         _state.update { it.copy(rootManager = it.rootManager.copy(busyUids = it.rootManager.busyUids + target.uid)) }
         viewModelScope.launch(Dispatchers.IO) {
-            val rc = KsuNative.setAppProfile(target.packageName, target.uid, allowSu = grant, hide = false)
+            val rc = setUidProfileSync(target, allowSu = grant, hide = false)
             if (rc == 0) {
                 appendLog(
                     if (grant) "✓ 已允许「${target.label}」使用 Root（下次启动生效）"
                     else "✓ 已撤销「${target.label}」的 Root 授权",
                     LogLevel.SUCCESS,
                 )
+                _state.update {
+                    it.copy(
+                        toast = if (grant) "已允许「${target.label}」使用 Root，下次启动生效"
+                        else "已撤销「${target.label}」的 Root 授权",
+                    )
+                }
             } else {
                 val msg = KsuNative.errnoText(rc)
                 appendLog("✗ 更新「${target.label}」Root 授权失败：$msg", LogLevel.ERROR)
@@ -1575,7 +1613,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     appendLog("⚠ 部分隐藏增强未能开启：$warning", LogLevel.WARN)
                 }
             }
-            val rc = KsuNative.setAppProfile(target.packageName, target.uid, allowSu = false, hide = hide)
+            val rc = setUidProfileSync(target, allowSu = false, hide = hide)
             if (rc == 0) {
                 appendLog(
                     if (hide) "✓ 已对「${target.label}」启用隐藏（卸载模块挂载 + 全局隐藏增强），重新打开该应用后生效"

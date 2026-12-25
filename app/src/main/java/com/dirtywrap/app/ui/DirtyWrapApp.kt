@@ -758,10 +758,20 @@ fun DirtyWrapApp(vm: MainViewModel) {
     LaunchedEffect(tab) { vm.saveTab(tab.name) }
 
     fun copyLogs() {
-        val text = vm.logsAsText()
+        val full = vm.logsAsText()
+        val maxCopyChars = 200_000
+        val truncated = full.length > maxCopyChars
+        val text = if (truncated) full.takeLast(maxCopyChars) else full
         scope.launch {
-            clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("DirtyWrap Logs", text)))
-            snackbarHostState.showSnackbar("日志已复制到剪贴板", duration = SnackbarDuration.Short)
+            val ok = runCatching {
+                clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("DirtyWrap Logs", text)))
+            }.isSuccess
+            val msg = when {
+                !ok -> "复制失败，日志过长请改用分享导出"
+                truncated -> "日志较长，已复制最近部分到剪贴板；完整日志请用分享"
+                else -> "日志已复制到剪贴板"
+            }
+            snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short)
         }
     }
 
@@ -788,7 +798,10 @@ fun DirtyWrapApp(vm: MainViewModel) {
                     putExtra(Intent.EXTRA_TEXT, text.takeLast(128_000))
                 }
             }
-            runCatching { context.startActivity(Intent.createChooser(intent, "分享日志")) }
+            val chooser = Intent.createChooser(intent, "分享日志").apply {
+                if (fileUri != null) addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            runCatching { context.startActivity(chooser) }
                 .onFailure { snackbarHostState.showSnackbar("没有可用的分享目标", duration = SnackbarDuration.Short) }
         }
     }
@@ -930,7 +943,7 @@ private fun DwSnackbar(data: SnackbarData) {
     val status = LocalStatusColors.current
     val colors = MaterialTheme.colorScheme
     val errorWords = listOf("失败", "异常", "错误", "无法", "不可用", "不支持", "拒绝", "断开", "超时", "不足", "未就绪", "未通过", "未完成")
-    val okWords = listOf("成功", "已复制", "已重启", "已连接", "已获取", "完成", "就绪", "已校验", "已部署", "已删除", "已恢复", "已保存", "已释放", "已开启", "已关闭", "已隐藏", "已清理", "已注册")
+    val okWords = listOf("成功", "已复制", "已重启", "已连接", "已获取", "完成", "就绪", "已校验", "已部署", "已删除", "已恢复", "已保存", "已释放", "已开启", "已关闭", "已隐藏", "已清理", "已注册", "已允许", "已撤销")
     val warnWords = listOf("请", "需要", "先", "稍候", "建议", "注意", "只能", "取消", "未")
     val (label, accent, icon) = when {
         errorWords.any { message.contains(it) } -> Triple("操作未完成", status.error, Icons.Rounded.ErrorOutline)

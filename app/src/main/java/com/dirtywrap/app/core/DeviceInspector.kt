@@ -62,19 +62,19 @@ object DeviceInspector {
      */
     suspend fun shellSnapshot(backend: ShellBackend, base: DeviceInfo): DeviceInfo {
         val script = buildString {
-            append("echo @@KERNEL=$(uname -r)")
-            append("; echo @@MODEL=$(getprop ro.product.model)")
-            append("; echo @@BRAND=$(getprop ro.product.brand)")
-            append("; echo @@RELEASE=$(getprop ro.build.version.release)")
-            append("; echo @@SDK=$(getprop ro.build.version.sdk)")
-            append("; echo @@ABI=$(getprop ro.product.cpu.abi)")
-            append("; echo @@PAGESIZE=$(getconf PAGESIZE 2>/dev/null)")
-            append("; echo @@ENFORCE=$(cat /sys/fs/selinux/enforce 2>/dev/null)")
-            append("; echo @@GETENFORCE=$(getenforce 2>/dev/null)")
-            append("; echo @@CTX=$(cat /proc/self/attr/current 2>/dev/null | tr -d '\\0')")
-            append("; echo @@ID=$(id 2>/dev/null)")
-            append("; echo @@KTLS=$(if [ -d /sys/module/tls ] || [ -e /proc/net/tls_stat ] || grep -q '^tls ' /proc/modules 2>/dev/null; then echo 1; elif [ -r /proc/modules ]; then echo 0; fi)")
-            append("; echo @@FINGERPRINT=$(getprop ro.build.fingerprint)")
+            append("echo \"@@KERNEL=$(uname -r)\"")
+            append("; echo \"@@MODEL=$(getprop ro.product.model)\"")
+            append("; echo \"@@BRAND=$(getprop ro.product.brand)\"")
+            append("; echo \"@@RELEASE=$(getprop ro.build.version.release)\"")
+            append("; echo \"@@SDK=$(getprop ro.build.version.sdk)\"")
+            append("; echo \"@@ABI=$(getprop ro.product.cpu.abi)\"")
+            append("; echo \"@@PAGESIZE=$(getconf PAGESIZE 2>/dev/null)\"")
+            append("; echo \"@@ENFORCE=$(cat /sys/fs/selinux/enforce 2>/dev/null)\"")
+            append("; echo \"@@GETENFORCE=$(getenforce 2>/dev/null)\"")
+            append("; echo \"@@CTX=$(cat /proc/self/attr/current 2>/dev/null | tr -d '\\0')\"")
+            append("; echo \"@@ID=$(id 2>/dev/null)\"")
+            append("; echo \"@@KTLS=$(if [ -d /sys/module/tls ] || [ -e /proc/net/tls_stat ] || grep -q '^tls ' /proc/modules 2>/dev/null; then echo 1; elif [ -r /proc/modules ]; then echo 0; fi)\"")
+            append("; echo \"@@FINGERPRINT=$(getprop ro.build.fingerprint)\"")
             KEY_PATHS.forEach { (path, _) ->
                 append("; [ -e '$path' ] && echo '@@PATH=$path' || true")
             }
