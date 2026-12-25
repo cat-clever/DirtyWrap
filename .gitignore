@@ -10,4 +10,5 @@ local.properties
 dist/
 *.jks
 *.keystore
+!app/release.keystore
 keystore.properties

@@ -12,18 +12,22 @@ val keystoreProps = Properties().apply {
         keystorePropsFile.inputStream().use { load(it) }
     }
 }
-val releaseStoreFilePath = System.getenv("RELEASE_STORE_FILE")
-    ?: keystoreProps.getProperty("storeFile")
-val releaseStorePassword = System.getenv("RELEASE_STORE_PASSWORD")
-    ?: keystoreProps.getProperty("storePassword")
-val releaseKeyAlias = System.getenv("RELEASE_KEY_ALIAS")
-    ?: keystoreProps.getProperty("keyAlias")
-val releaseKeyPassword = System.getenv("RELEASE_KEY_PASSWORD")
-    ?: keystoreProps.getProperty("keyPassword")
-val hasReleaseSigning = !releaseStoreFilePath.isNullOrBlank() &&
-    !releaseStorePassword.isNullOrBlank() &&
-    !releaseKeyAlias.isNullOrBlank() &&
-    !releaseKeyPassword.isNullOrBlank() &&
+val releaseStoreFilePath = System.getenv("RELEASE_STORE_FILE")?.takeIf { it.isNotBlank() }
+    ?: keystoreProps.getProperty("storeFile")?.takeIf { it.isNotBlank() }
+    ?: "release.keystore"
+val releaseStorePassword = System.getenv("RELEASE_STORE_PASSWORD")?.takeIf { it.isNotBlank() }
+    ?: keystoreProps.getProperty("storePassword")?.takeIf { it.isNotBlank() }
+    ?: "dirtywrap-release"
+val releaseKeyAlias = System.getenv("RELEASE_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+    ?: keystoreProps.getProperty("keyAlias")?.takeIf { it.isNotBlank() }
+    ?: "dirtywrap"
+val releaseKeyPassword = System.getenv("RELEASE_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+    ?: keystoreProps.getProperty("keyPassword")?.takeIf { it.isNotBlank() }
+    ?: "dirtywrap-release"
+val hasReleaseSigning = releaseStoreFilePath.isNotBlank() &&
+    releaseStorePassword.isNotBlank() &&
+    releaseKeyAlias.isNotBlank() &&
+    releaseKeyPassword.isNotBlank() &&
     file(releaseStoreFilePath).isFile
 
 android {
@@ -46,7 +50,7 @@ android {
     signingConfigs {
         if (hasReleaseSigning) {
             create("release") {
-                storeFile = file(releaseStoreFilePath!!)
+                storeFile = file(releaseStoreFilePath)
                 storePassword = releaseStorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword
@@ -59,7 +63,8 @@ android {
             isMinifyEnabled = false
         }
         release {
-            // 配置 keystore.properties 或 RELEASE_* 环境变量时使用固定签名；未配置时回退 debug 签名便于本地测试。
+            // 默认使用仓库内置的固定 release.keystore 签名，保证本地与 CI 构建签名一致、可覆盖升级；
+            // 如需自定义签名，可通过 keystore.properties 或 RELEASE_* 环境变量覆盖。
             isMinifyEnabled = false
             isShrinkResources = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
