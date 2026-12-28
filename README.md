@@ -25,7 +25,7 @@
 | **设备 Device** | 一键体检：内核版本与 DirtyWrap 影响范围判定、KMI 匹配（含启发式推断标注）、**Root 状态实测**、SELinux 状态、`tls`(kTLS) 模块、页大小、关键路径存在性、uid/context；支持刷新 |
 | **管理 Manage** | **Root 管理**：临时 Root 生效后，通过 KernelSU / SukiSU-Nova 动态管理器接口为本应用激活管理能力；按应用管理 **Root 授权**与 **隐藏 Root 痕迹**，支持搜索 / 筛选、全局隐藏增强开关、**排除系统应用**（仅列表展示开关，持久化保存）与即时状态显示（详见「Root 管理」一节） |
 | **模块 Modules** | **KernelSU 模块与内置 Zygisk 管理**：通过 `/data/adb/ksud` 管理模块与 SukiSU 内置 Zygisk（NyaZygisk），支持内置 Zygisk 状态检测、热启停（`ksud zygisk on/off`）、热重载（`rearm`）、`custom_linker`/`plt_engine` 配置、已服务 Zygisk 模块查看以及与第三方 Zygisk 提供者热切换（`switch`）；常规模块支持列表/搜索/筛选、启停、本地 `.zip` 安装、运行 `action.sh`、内置安全 `WebUI`、卸载/撤销卸载与软重启生效（`soft-reboot`） |
-| **控制台 Console** | 终端风格实时输出（按 `[+]`/`[-]`/`[*]` 着色）、按当前状态给出下一步主按钮（一键提权 / 打开 Root shell / 重新检测 / 连接运行通道）、仅在 Root 命令行可输入时显示快捷命令与输入框、复制 / 分享 / 清空 / 停止会话 |
+| **控制台 Console** | 终端风格实时输出（按 `[+]`/`[-]`/`[*]` 着色）、顶部「取 Root 引擎」下拉（DirtyWrap 内置 / UHIDRoot / Chillet / LSPrivilege，选择持久化）、按当前状态给出下一步主按钮（一键提权 / 打开 Root shell / 重新检测 / 连接运行通道）、仅在 Root 命令行可输入时显示快捷命令与输入框、复制 / 分享 / 清空 / 停止会话 |
 | **设置 Settings** | **应用更新**（检查 GitHub Releases 最新版，支持填写更新软件加速下载地址，默认直连、优先推荐 `https://gh-proxy.com`，下载后有 Root 直接静默安装、无 Root 走系统默认安装）、主题模式（跟随系统 / 暗色 / 亮色）、Material You 动态取色、保持屏幕常亮、高级选项与全部命令、关于（含本应用仓库地址）与安全提示 |
 
 ### 设计取向（参考 Shevery）
@@ -130,9 +130,28 @@ adb install -r dist/DirtyWrap-v1.0.0-debug.apk
 
 日常只需要首页的一个「一键提权」。`setup` / `stage1` / `restore` / `shell` 等子命令作为高级排障入口保留在「更多 → 高级选项」中。「更多」页不再显示内置二进制 / 日志 / 调试文件卡片。
 
+### 取 Root 引擎切换（2026-12-28 新增）
+
+控制台顶部新增「取 Root 引擎」下拉，`一键提权` 可按所选引擎执行（选择保存在 SharedPreferences 的 `acquire_engine`；会话进行中下拉锁定）：
+
+| 引擎 | 说明 |
+|---|---|
+| **DirtyWrap 内置**（默认） | 原来的 `full` → 失败自动回退 `stage1` 流程，行为不变。 |
+| **UHIDRoot** | 复用 uhidroot 适配：`libdwuhid.so`（原 `tool`）+ 按 `uname -r` 精确匹配 `profiles/index.json` 的配置档 + `late-load.sh`，暂存到 `/data/local/tmp/dw_engine/uhidroot/` 后执行 `./tool --mode=real_cred --force-fire --spray 4096 --spread 4096 300 --profile ./profile.json --workdir /data/local/tmp/dw_engine/uhidroot`（通过 `CVE99491_SHELL_CMD` + `MGR_PKG=com.dirtywrap.app` 调用 `late-load.sh`，脚本内再执行 `ksud late-load --allow-shell --package-name com.dirtywrap.app`，不调用 `monkey`/`am start` 拉起自身）。仅 6.6 / 6.12 / 6.18 内核；开机不足 90s 直接报错、不足 180s 给警告；退出码 0 或 4 视为「步骤完成」（4 = 已拿到 Root 但有 guard/驻留进程/su 未就绪等一般告警），严重 SELinux 异常（`initialized=0` / 策略头恢复失败 / `armed failure` / `late-load` 上下文异常）以退出码 5 失败并提示立即重启，失败/告警时自动回显 `late-load.txt` 尾部。 |
+| **Chillet** | 复用 chillets 适配：`libdwchillet.so`（原 `timer`，复制为暂存目录下的 `timer`），按内核 release/release_prefix + page_size 选 conf，优先级为：设备身份匹配的 `dirty/` 机型专用档（rank 0）> 顶层通用档精确 release 命中（rank 1）> 顶层通用档仅 `release_prefix` 命中（rank 2）；**不实现 Samsung 链，samsung_mode=1 的 conf 一律跳过**。只运行 fake 阶段（`--protocol 3 fake` late-load KernelSU，`setsid` 停驻，等 `KSU_LOADED`，超时 480s；fake 阶段在参考实现里由 shell 身份独立启动，不依赖 shell 阶段上下文）：`parking without reap` 只表示停止轮询，停驻后会复查 `KSU_LOADED` / `KSU_STALE` / `KSU_MISSING` 等结果行，仅当命中 `KSU_LOADED` 或 `[ksu] late-load rc=0` 才继续 `su -c id` 校验 `uid=0`（兼容 `u:r:ksu:s0` 与 `u:r:su:s0`），否则按植入失败报错（exit 4）并打印日志尾部；`KSU_MISSING` / `KSU_STALE`（已加载模块 UAPI 不兼容） / `selinux write failed` / `ksud missing` 立即失败（exit 3）并打印日志尾部。`run.sh` 只是监督器（暂存于 `/data/local/tmp/dw_engine/chillet/`，conf 为 `conf/active.conf`），校验通过后置 Permissive（exit 0）；若 KernelSU 已加载但 shell 侧 `su` 不可用（例如开启了 `shell_su_adb_only`），打印日志尾部后以 exit 6 移交 App 侧同时实测本机 `su` 与 shell `su`（`0` / `6` 均进入 App 侧最终 Root 验证）。 |
+| **LSPrivilege** | 复用 lspriv 适配：`libdwlspriv.so` + 按 `uname -r` 精确匹配的内置偏移档 `kernel-profiles/<release>.bin`（87 个），暂存到 `/data/local/tmp/dw_engine/lspriv/`，以 `--load-prebuilt-profile <档>` 运行，环境变量 `LSPRIVILEGE_HOME/TMPDIR/LSPRIVILEGE_KSU_LOG/LSPRIVILEGE_MANAGER_PKG/LSPRIVILEGE_KSUD`（管理器 `com.dirtywrap.app`），失败或含 `[!]` 告警时回显 `ksu.log` 尾部到控制台，成功退出码 0。 |
+
+非内置引擎的约定：
+
+- 仍然需要 Shizuku / Shevery 的 **shell 通道** 来暂存与启动；引擎二进制与配置档全部随 APK 打包（`assets/engines/<engine>/` 与 `jniLibs/arm64-v8a/libdw*.so`），不联网下载；没有匹配本机内核的配置档时在准备阶段直接报错，不会盲跑。
+- **文件位置与卸载残留**：随包数据（引擎二进制、conf、偏移档、late-load.sh）只在 APK 内，卸载即删。三个引擎的暂存统一放共享目录 `/data/local/tmp/dw_engine/<engine>/`（`/data/local/tmp` 属于所有 App 与 shell，卸载 App 不会删除它，也不保证随重启清空）：App 私有数据目录 shell 不可访问/不可执行，`/sdcard` 与 `Android/data` 是 `noexec`；安装目录 `nativeLibraryDir`（`/data/app/.../lib/arm64/`）本身也属于应用安装目录、卸载即删，且 AOSP 默认允许 shell 执行（内置方案就是直接从这里跑 `libdwroot.so`），三个引擎之所以仍先复制 755 到暂存目录，是因为 Chillet 的 `timer`、UHIDRoot 的 `tool` 需要自定义文件名，配置档/脚本/日志需要一个可写工作目录，同时规避个别 OEM 对 shell 直接执行 `apk_data_file` 的限制。清理方面：每个引擎命令都注册幂等（`_DW_CLEANED` 防重入）的 `_dw_clean`（复制日志 + 仅清理本引擎自己的子目录并用 `rmdir` 尝试删除空的 `/data/local/tmp/dw_engine`，绝不误删其他引擎保留的目录；若点击「停止」触发 SIGTERM trap 时后台主进程仍存活且未停驻，只做安全落盘护栏/日志与结束 `sleep`/watchdog，不抽走后台进程正在使用的工作目录与运行时脚本，留待下次准备或重启清理），并同时装 EXIT(`trap ... 0`) 与 INT/TERM/HUP 的 trap。三个引擎都是「后台启动二进制（合并 `2>&1`）+ `wait`」：SIGTERM 到达最外层 shell 时 `wait` 会被立即打断、trap 当场执行清理并让监督器以 143 退出（后台引擎进程本身不随之结束）；此前前台同步命令时 shell 要等子进程结束才执行 trap，而 `ShizukuRemoteProcess` 未重写 `destroyForcibly()`（实际只再调一次 `destroy()` 发 `SIGTERM`，并非 `SIGKILL`），会导致停止按钮无法触发 trap 也无法立刻结束外层 shell。每次准备引擎前先执行同一套清理（UHIDRoot 会先完成 `PARKED` 护栏校验再清理；清理旧版 `/data/local/tmp/cve99491` 或暂存目录时仅抢救当前 boot 的 `PARKED`，绝不用旧 boot 覆盖现有护栏，且源 `PARKED` 不可读或抢救失败时保留源目录以维持 fail-closed）；prepare 中途失败（配置档校验失败、写入/复制失败、异常或被取消）会立即回滚清理已写入的半成品；准备成功但进程未启动就被停止或 `open()` 失败时同样兜底清理。运行日志写到 `Android/data/com.dirtywrap.app/files/engine-logs/`（卸载跟随删除）；Chillet 通过实际创建并删除探测文件判断日志目录是否可写，无权限自动退回 `/data/local/tmp` 日志并在退出时删除（可写时该目录下的 `chillet-timer.log` 在停止后保留，下次运行覆盖）；UHIDRoot / LSPrivilege 在退出时尝试把日志复制到该目录，失败则静默丢弃（无残留但会丢排查日志）。**UHIDRoot 的 PARKED 防 panic 护栏**：`libdwuhid.so` 一旦进入 armed 段（或 `park_holder`）就会在 `$workdir/PARKED` 写入当前 `boot_id` 且同一 boot 内不再删除，同一 boot 内即使加 `--force-fire` 也会硬拒绝再次运行（防止二次触发内核 panic）。由于退出清理会删除整个暂存目录，现在在删除前（以及停止/信号 trap 时）先 `mkdir -p` 并持久化到 `Android/data/com.dirtywrap.app/files/uhidroot-parked`，若拿不到外部目录或 `shell` 写入外部目录失败则自动回退写到 `/data/local/tmp/.dw_uhidroot_parked`；若停止时 `tool` 仍在后台运行且尚未写出 `$workdir/PARKED`（`elif` 避免覆盖已复制的 `PARKED`），trap 会写入当前 `boot_id`（读不到时写非空占位符 `unknown`，避免重定向把文件截成空）。`prepare()` 在 UHIDRoot 分支先以单次 shell 命令同时检查外部目录、回退路径、暂存目录与旧版目录中的 `PARKED` 标记（不吞取消异常，超时或执行失败时按 fail-closed 拒绝启动），只要命中当前 `boot_id`（或读不到 `boot_id`/标记不可读/空文件/非合法 UUID）就直接报错拒绝；重启后合法旧 `boot_id` 自动放行并清理，而跨重启残留的 `unknown`/空/截断标记在 mtime 明确早于本次开机时间（`now - /proc/uptime - 10s`）时也会自动清理解锁，不会永久锁死。「恢复系统状态」弹层同样会探测该 `PARKED` 护栏（离线时也可通过外部目录探测并给出手动重启指引）。注意优先路径位于 App 专属外部目录，卸载 App 会一并删除（若卸载后同一 boot 内重装，护栏会失效；只有回退到 `/data/local/tmp/.dw_uhidroot_parked` 的副本才会跨卸载残留并在下次开机准备时自动清理）。**已知边界**：① EXIT trap 只在正常退出/显式 `exit` 时触发，INT/TERM/HUP trap 也只在信号送到最外层 shell 进程本身时才执行；`SIGKILL`、断线后 shell 已死、App 被强杀或在引擎会话中途卸载 App 时 trap 没机会跑，暂存与硬编码临时文件不会自动消失，要等下一次启动/准备引擎时清掉（或手动 `rm -rf /data/local/tmp/dw_engine` 并删除上面列出的硬编码文件）；trap 也不会结束 `setsid` 停驻或仍在后台运行的 `timer`/`tool` 子进程（设计如此），它们在清理之后才写出的硬编码临时文件仍可能成为新残留；② 「超时」清理只存在于 Chillet 监督器内部的等待循环（fake 阶段 480s，超时 exit 5 会触发 trap）；UHIDRoot 与 LSPrivilege 的等待没有超时上限，点「停止」时进程发 `SIGTERM` 打断 `wait` 立即触发 trap 清理；③ 引擎常驻的 timer / tool 进程不受卸载影响，卸载 App 不会结束它们——这是这些提权方式本身的性质；④ 内置 DirtyWrap 方案自己的 `/data/local/tmp/dwroot` 运行目录不受本次改动影响（见下文「运行期目录」）。
+- **不做引擎间自动回退**：引擎失败（非 0 退出码、准备失败）时流程标记为「提权未完成」，日志与 toast 提示可切换其他引擎或改回内置方案重试；只有「内置」引擎仍是 Stage 0 → Stage 1 自动回退。
+- 引擎退出码被接受后会复用原有的一键收尾：`su -c` 实测 Root → 成功则自动打开 Root shell（`ROOT_SU`，直接由 App 调 `/system/bin/su`）。
+- 「停止」只会向外层监督 shell 发 SIGTERM 并结束它（引擎二进制以后台+`wait` 运行，不随监督器结束；trap 立即执行暂存清理），1.2s 后仍在则再调一次 `destroyForcibly()`（在 `ShizukuRemoteProcess` 上等价于再次 `destroy()`）；引擎自己停驻的内核线程/进程（chillet timer、uhidroot tool）不会也不应被连带杀掉，需要清理请重启手机。
+
 ### 一键提权自动流程（2026-12-25 更新）
 
-**问：一键提权时，如果 Stage 0 不行，会自动尝试 Stage 1 吗？**
+**问：一键提权时，如果 Stage 0 不行，会自动尝试 Stage 1 吗？**（仅「DirtyWrap 内置」引擎；其他引擎见上一节，不自动回退）
 
 **答：会。** 新版 `MainViewModel` 的自动流程如下：
 

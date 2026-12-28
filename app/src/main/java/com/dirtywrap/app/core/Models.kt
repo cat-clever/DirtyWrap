@@ -100,6 +100,8 @@ enum class SessionPhase {
 data class SessionState(
     val phase: SessionPhase = SessionPhase.IDLE,
     val action: ExploitAction? = null,
+    /** 本次会话实际使用的取 Root 引擎（仅一键提权 FULL 会话赋值；避免后续切换下拉或运行其他命令时首页文案张冠李戴） */
+    val engine: AcquireEngine? = null,
     val exitCode: Int? = null,
     val startedAt: Long = 0L,
     val finishedAt: Long = 0L,
@@ -245,6 +247,10 @@ data class RestoreDialogState(
     val rebootNeeded: Boolean = false,
     val runtimePresent: Boolean = false,
     val stage0Orphan: Boolean = false,
+    /** UHIDRoot 在本次开机写下了 PARKED 护栏（内核可能仍有驻留 anchor/holder），需重启清理 */
+    val uhidParked: Boolean = false,
+    /** 当前是否具备自动下发重启指令的通道（Shell 通道或本机 su）；离线命中本地 PARKED 时为 false，提示手动重启 */
+    val canAutoReboot: Boolean = true,
     val uncertain: Boolean = false,
     val rebooting: Boolean = false,
 )

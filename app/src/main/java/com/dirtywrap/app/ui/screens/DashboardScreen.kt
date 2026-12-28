@@ -53,6 +53,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.dirtywrap.app.core.AcquireEngine
 import com.dirtywrap.app.core.ChainProgress
 import com.dirtywrap.app.core.ExploitAction
 import com.dirtywrap.app.core.LogLevel
@@ -110,9 +111,10 @@ private fun heroPalette(state: UiState): HeroPalette {
             HeroPalette(Color(0xFF3B3320), Color(0xFF1F1B12), Amber, Icons.Rounded.Restore)
         session.phase == SessionPhase.SUCCESS ->
             HeroPalette(Color(0xFF0C6B4E), Color(0xFF084434), Lime, Icons.Rounded.Check)
-        device.loaded && device.pageSize != 4096L ->
+        // 页大小 / 受影响内核范围是内置 DirtyWrap 方案的适用条件；选定第三方引擎时由引擎自己的校验负责
+        device.loaded && state.acquireEngine == AcquireEngine.BUILTIN && device.pageSize != 4096L ->
             HeroPalette(Color(0xFF4A3512), Color(0xFF2A1F0C), Amber, Icons.Rounded.ErrorOutline)
-        device.loaded && device.kernel.inAffectedRange == false ->
+        device.loaded && state.acquireEngine == AcquireEngine.BUILTIN && device.kernel.inAffectedRange == false ->
             HeroPalette(Color(0xFF31404A), Color(0xFF1B262D), Sky, Icons.Rounded.Shield)
         else ->
             HeroPalette(Color(0xFF0E6B4E), Color(0xFF0A3F30), Lime, Icons.Rounded.Bolt)
@@ -138,8 +140,8 @@ private fun heroHeadline(state: UiState): String {
         s.phase == SessionPhase.SUCCESS -> "步骤已完成"
         state.root.available -> "Root 权限已就绪"
         !state.shell.ready -> "请先连接运行通道"
-        d.loaded && d.pageSize != 4096L -> "本机内核暂不支持"
-        d.loaded && d.kernel.inAffectedRange == false -> "本机内核可能不适用"
+        d.loaded && state.acquireEngine == AcquireEngine.BUILTIN && d.pageSize != 4096L -> "本机内核暂不支持"
+        d.loaded && state.acquireEngine == AcquireEngine.BUILTIN && d.kernel.inAffectedRange == false -> "本机内核可能不适用"
         else -> "一键获取 Root 权限"
     }
 }
@@ -149,27 +151,30 @@ private fun heroSubline(state: UiState): String {
     val d = state.device
     val rootSession = state.inRootSession()
     val working = (s.busy && !rootSession) || state.oneClickActive
+    val sessionEngine = s.engine
     return when {
         rootSession ->
             "已进入 Root 命令行，输入命令即可使用。重启手机后会恢复原状，需要重新提权。"
         working -> when {
             s.action == ExploitAction.FULL && state.stage0Skipped ->
                 "已自动切换到备用方案，正在继续提权；请保持手机解锁，成功后会自动打开 Root shell。"
+            s.action == ExploitAction.FULL && sessionEngine != null && sessionEngine != AcquireEngine.BUILTIN ->
+                "正在使用 ${sessionEngine.label} 引擎提权；请保持手机解锁，成功后会自动确认 Root 并打开 Root shell。"
             s.action == ExploitAction.FULL ->
                 "正在自动尝试可用方案；若标准方案不适用，会自动切换备用方案，全程无需手动操作。"
             s.action == ExploitAction.STAGE1 && state.oneClickActive ->
                 "备用方案执行中，完成后会自动确认 Root 并打开 Root shell，请保持手机解锁。"
             else -> "正在执行「${s.action?.title ?: "任务"}」，可在控制台查看实时进度。"
         }
+        s.phase == SessionPhase.FAILED && s.action == ExploitAction.FULL && sessionEngine != null && sessionEngine != AcquireEngine.BUILTIN ->
+            "本次 ${sessionEngine.label} 引擎未完成；具体原因已记录在控制台日志中，按日志提示处理后重试或切换引擎。"
         s.phase == SessionPhase.FAILED ->
             "别担心，保持手机解锁后再试一次即可；具体原因已记录在控制台日志中。"
         state.root.available && (s.phase == SessionPhase.STOPPED || s.phase == SessionPhase.SUCCESS) ->
             "本次开机内 Root 权限仍然有效。点「打开 Root shell」即可再次进入；重启手机后需要重新提权。"
         s.phase == SessionPhase.STOPPED ->
             if (s.action == ExploitAction.ROOT_SU) {
-                "Root 命令行已退出。本次开机内可以随时重新打开，重启手机后需要重新提权。"
-            } else if (s.action == ExploitAction.FULL) {
-                "Root 会话已退出。本次开机内可以随时重新打开，重启手机后需要重新提权。"
+                "Root 命令行已退出。需要时可重新检测或重新提权。"
             } else {
                 "操作已停止，需要时可以重新发起。"
             }
@@ -177,6 +182,8 @@ private fun heroSubline(state: UiState): String {
             if (state.oneClickActive) "步骤已完成，正在确认 Root 权限，马上为你打开 Root shell…" else "操作已完成。"
         state.root.available -> "点「打开 Root shell」即可使用 Root 权限。提权只在本次开机有效，重启手机后需要重新提权。"
         !state.shell.ready -> "请先启动并授权 Shizuku 或 Shevery，App 需要它来执行提权。"
+        state.acquireEngine != AcquireEngine.BUILTIN ->
+            "当前引擎：${state.acquireEngine.label}（${state.acquireEngine.summary}）点「一键提权」按所选引擎执行，成功后直接打开 Root shell。"
         d.loaded && d.pageSize != 4096L -> "当前需要 4K 内核页，本机为 ${d.pageSize}，暂不支持自动提权。"
         d.loaded && d.kernel.inAffectedRange == false -> "内核 ${d.kernel.display}：${d.kernel.rangeNote}。仍可尝试一键提权，但不保证成功。"
         else -> "点「一键提权」就行：自动尝试可用方案，必要时无缝切换备用方案，成功后直接打开 Root shell。"
@@ -235,7 +242,8 @@ private fun HeroCard(
         s.phase == SessionPhase.SUCCESS -> "操作完成"
         s.phase == SessionPhase.STOPPED -> "已停止"
         !state.shell.ready -> "等待连接运行通道"
-        else -> "DIRTYWRAP · 一键提权"
+        else -> if (state.acquireEngine == AcquireEngine.BUILTIN) "DIRTYWRAP · 一键提权"
+        else "${state.acquireEngine.label} · 一键提权"
     }
     Column(
         modifier = Modifier
@@ -306,7 +314,11 @@ private fun HeroCard(
         Spacer(Modifier.height(14.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                "自动选择方案  ·  自动打开 Root shell  ·  重启后恢复原状",
+                if (state.acquireEngine == AcquireEngine.BUILTIN) {
+                    "自动选择方案  ·  自动打开 Root shell  ·  重启后恢复原状"
+                } else {
+                    "使用 ${state.acquireEngine.label} 引擎  ·  自动打开 Root shell  ·  重启后恢复原状"
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = Color.White.copy(alpha = 0.55f),
             )
@@ -407,22 +419,41 @@ private fun ChannelStrip(state: UiState, onConnect: () -> Unit) {
 }
 
 @Composable
-private fun ChainCard(chain: ChainProgress, session: SessionState, skippedStage0: Boolean, rootAvailable: Boolean) {
+private fun ChainCard(
+    chain: ChainProgress,
+    session: SessionState,
+    skippedStage0: Boolean,
+    rootAvailable: Boolean,
+    engine: AcquireEngine,
+) {
     val status = LocalStatusColors.current
     // 以 RootInspector 的实测结果为准：只要本次开机已经确认拿到 Root（哪怕 App 进程被系统回收后重新打开、
     // 或 Root 是设备上原本就有的），提权步骤就应显示为完成，不能停在 0/4。
     val rootDone = rootAvailable
-    val steps = listOf(
-        ChainStep(
-            title = "建立临时通道",
-            desc = if (skippedStage0) "本步骤在本机不适用，已自动跳过" else "标准方案的第一步，为后续提权做准备",
-            done = if (rootDone) !skippedStage0 else chain.stage0 && !skippedStage0,
-            skipped = skippedStage0,
-        ),
-        ChainStep("写入提权组件", "临时加载所需组件，不改动系统分区", rootDone || chain.bridge),
-        ChainStep("触发内核提权", "通过系统进程加载内核模块", rootDone || chain.hook),
-        ChainStep("完成 Root 提权", "确认 Root 权限并打开 Root shell", rootDone || chain.permissive || chain.rootShell),
-    )
+    val isThirdPartyEngine = engine != AcquireEngine.BUILTIN &&
+        (session.action == null || session.action == ExploitAction.FULL || session.action == ExploitAction.ROOT_SU)
+    val steps = if (isThirdPartyEngine) {
+        val staged = rootDone || chain.bridge ||
+            (session.action == ExploitAction.FULL && session.engine == engine &&
+                (session.phase == SessionPhase.RUNNING || session.phase == SessionPhase.SUCCESS || session.phase == SessionPhase.ROOT_SHELL))
+        listOf(
+            ChainStep("选档与暂存", "匹配本机内核配置档并暂存 ${engine.label} 引擎", staged),
+            ChainStep("执行内核提权", "运行 ${engine.label} 引擎并加载 KernelSU", rootDone || chain.hook),
+            ChainStep("确认 Root 权限", "确认 Root 权限并打开 Root shell", rootDone || chain.permissive || chain.rootShell),
+        )
+    } else {
+        listOf(
+            ChainStep(
+                title = "建立临时通道",
+                desc = if (skippedStage0) "本步骤在本机不适用，已自动跳过" else "标准方案的第一步，为后续提权做准备",
+                done = if (rootDone) !skippedStage0 else chain.stage0 && !skippedStage0,
+                skipped = skippedStage0,
+            ),
+            ChainStep("写入提权组件", "临时加载所需组件，不改动系统分区", rootDone || chain.bridge),
+            ChainStep("触发内核提权", "通过系统进程加载内核模块", rootDone || chain.hook),
+            ChainStep("完成 Root 提权", "确认 Root 权限并打开 Root shell", rootDone || chain.permissive || chain.rootShell),
+        )
+    }
     val activeSteps = steps.filter { !it.skipped }
     val activeIndex = when {
         rootDone -> -1
@@ -730,7 +761,20 @@ fun DashboardScreen(
         item {
             SectionLabel("提权进度", trailing = if (state.oneClickActive) "自动流程进行中" else "自动适配")
         }
-        item { ChainCard(state.chain, state.session, skippedStage0 = skippedStage0, rootAvailable = state.root.available) }
+        item {
+            val displayEngine = if ((state.session.busy || state.oneClickActive) && state.session.action == ExploitAction.FULL) {
+                state.session.engine ?: state.acquireEngine
+            } else {
+                state.acquireEngine
+            }
+            ChainCard(
+                chain = state.chain,
+                session = state.session,
+                skippedStage0 = skippedStage0,
+                rootAvailable = state.root.available,
+                engine = displayEngine,
+            )
+        }
         item {
             SectionLabel(
                 "运行环境",

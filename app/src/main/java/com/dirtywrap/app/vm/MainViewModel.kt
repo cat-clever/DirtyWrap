@@ -10,12 +10,15 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.dirtywrap.app.BuildConfig
+import com.dirtywrap.app.core.AcquireEngine
+import com.dirtywrap.app.core.AcquireEngineRunner
 import com.dirtywrap.app.core.AppUpdater
 import com.dirtywrap.app.core.BuiltinZygiskState
 import com.dirtywrap.app.core.ChainProgress
 import com.dirtywrap.app.core.DeployResult
 import com.dirtywrap.app.core.DeviceInfo
 import com.dirtywrap.app.core.DeviceInspector
+import com.dirtywrap.app.core.EngineLaunch
 import com.dirtywrap.app.core.ExploitAction
 import com.dirtywrap.app.core.KsuFeatureIds
 import com.dirtywrap.app.core.KsuModule
@@ -46,6 +49,7 @@ import com.dirtywrap.app.core.exec
 import com.dirtywrap.app.core.isProcessAlive
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -84,6 +88,8 @@ data class UiState(
     val oneClickActive: Boolean = false,
     /** 一键提权中检测到 Stage 0 不可用，已自动改用 Stage 1 */
     val stage0Skipped: Boolean = false,
+    /** 「一键提权」使用的取 Root 引擎（默认 DirtyWrap 内置方案） */
+    val acquireEngine: AcquireEngine = AcquireEngine.BUILTIN,
     val logs: List<LogEntry> = emptyList(),
     val themeMode: ThemeMode = ThemeMode.DARK,
     val dynamicColor: Boolean = false,
@@ -119,6 +125,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         const val KEY_CHAIN_BOOT = "chain_boot_id"
         const val KEY_CHAIN_STATE = "chain_state"
         const val KEY_STAGE0_SKIPPED = "stage0_skipped"
+        const val KEY_ACQUIRE_ENGINE = "acquire_engine"
         const val MAX_LOGS = 4000
         const val SHEVERY_PKG = "com.hamondev.shevery"
         private val ANSI_REGEX = Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]")
@@ -273,6 +280,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 keepScreenOn = prefs.getBoolean(KEY_KEEP_SCREEN, true),
                 chain = savedChain,
                 stage0Skipped = savedSkipped,
+                acquireEngine = AcquireEngine.fromKey(prefs.getString(KEY_ACQUIRE_ENGINE, AcquireEngine.BUILTIN.key)),
                 rootManager = it.rootManager.copy(
                     excludeSystem = prefs.getBoolean(KEY_ROOT_EXCLUDE_SYSTEM, false),
                 ),
@@ -662,8 +670,189 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _state.update { it.copy(toast = "Shell 通道未就绪，请先连接 Shizuku/Shevery") }
             return
         }
-        // 「full」= 一键提权：自动流程（Stage 0 不可用时由 finishSession 自动回退 Stage 1）
+        // 「full」= 一键提权：选中的引擎不是内置方案时，整条链路交给该引擎，失败不回退内置 Stage 1。
+        if (action == ExploitAction.FULL && s.acquireEngine != AcquireEngine.BUILTIN) {
+            startEngineSession(s.acquireEngine)
+            return
+        }
+        // 内置方案：自动流程（Stage 0 不可用时由 finishSession 自动回退 Stage 1）
         startSession(action, oneClick = action == ExploitAction.FULL)
+    }
+
+    /** 切换「一键提权」使用的取 Root 引擎；会话进行中不允许切换。 */
+    fun setAcquireEngine(engine: AcquireEngine) {
+        if (_state.value.session.busy || _state.value.oneClickActive) {
+            _state.update { it.copy(toast = "会话进行中，请先停止或等待结束后再切换取 Root 引擎") }
+            return
+        }
+        prefs.edit().putString(KEY_ACQUIRE_ENGINE, engine.key).apply()
+        _state.update { it.copy(acquireEngine = engine, toast = "取 Root 引擎已切换为：${engine.label}") }
+        appendLog("[引擎] 一键提权引擎切换为 ${engine.label}：${engine.summary}", LogLevel.INFO)
+    }
+
+    // ───────────────────────── 其他取 Root 引擎 ─────────────────────────
+
+    /**
+     * 用选定的第三方引擎执行「一键提权」：准备（选档 + 暂存）→ 启动 → 等待退出码 → 确认 Root → 打开 Root shell。
+     * 引擎之间不做自动回退：失败时保留原因并提示用户切换引擎或改用内置方案。
+     */
+    private fun startEngineSession(engine: AcquireEngine) {
+        oneClickFlow = true
+        stage0FailedInSession = false
+        fatalPreflightFailureInSession = false
+        stopRequested = false
+        interactiveCommandSent = false
+        sawProcessOutput = false
+        outputStreamOpened.set(false)
+        _state.update {
+            it.copy(
+                session = SessionState(
+                    phase = SessionPhase.PREPARING,
+                    action = ExploitAction.FULL,
+                    engine = engine,
+                    startedAt = System.currentTimeMillis(),
+                ),
+                chain = ChainProgress(),
+                oneClickActive = true,
+                stage0Skipped = false,
+            )
+        }
+        appendLog("⏳ 一键提权开始：使用 ${engine.label} 引擎（${engine.summary}），请保持解锁…", LogLevel.INFO)
+        sessionJob = viewModelScope.launch(Dispatchers.IO) {
+            val launch = try {
+                AcquireEngineRunner.prepare(getApplication(), backend, engine, ::appendLog)
+            } catch (e: CancellationException) {
+                if (stopRequested) finishEngineSession(engine, null, null, null)
+                throw e
+            } catch (t: Throwable) {
+                appendLog("[${engine.label}] 引擎准备异常: ${t.javaClass.simpleName} ${t.message ?: ""}".trim(), LogLevel.ERROR)
+                finishEngineSession(engine, null, null, "引擎准备异常")
+                return@launch
+            }
+            if (stopRequested) {
+                AcquireEngineRunner.cleanupStaging(getApplication(), backend)
+                finishEngineSession(engine, null, null, null)
+                return@launch
+            }
+            if (launch == null) {
+                finishEngineSession(engine, null, null, "引擎准备未通过（详情见控制台日志）")
+                return@launch
+            }
+            _state.update { it.copy(session = it.session.copy(phase = SessionPhase.RUNNING)) }
+            val p = try {
+                backend.open(launch.command)
+            } catch (e: CancellationException) {
+                AcquireEngineRunner.cleanupStaging(getApplication(), backend)
+                if (stopRequested) finishEngineSession(engine, launch, null, null)
+                throw e
+            } catch (t: Throwable) {
+                val cause = (t as? InvocationTargetException)?.targetException ?: t.cause ?: t
+                appendLog("[${engine.label}] 无法启动进程: ${cause.javaClass.simpleName} ${cause.message ?: ""}".trim(), LogLevel.ERROR)
+                AcquireEngineRunner.cleanupStaging(getApplication(), backend)
+                finishEngineSession(engine, launch, null, "无法启动进程")
+                return@launch
+            }
+            process = p
+            if (stopRequested || !isActive) {
+                runCatching { p.destroy() }
+                if (process === p) process = null
+                // open() 刚返回时新的 shell 往往还没执行到 trap 那一行，销毁进程后补一次主动清理。
+                AcquireEngineRunner.cleanupStaging(getApplication(), backend)
+                finishEngineSession(engine, launch, null, null)
+                return@launch
+            }
+            // ShizukuRemoteProcess.getErrorStream() 未做缓存，每次调用都会跨 Binder dup 新 fd；
+            // 这里只取一次输入/错误流引用，确保排空超时关闭的是读协程正在阻塞的同一个 fd。
+            val outStream = runCatching { p.inputStream }.getOrNull()
+            val errStream = runCatching { p.errorStream }.getOrNull()
+            val closing = AtomicBoolean(false)
+            val readerJob = launch(Dispatchers.IO) { pumpEngine(outStream, errStream, engine, closing) }
+            pumpJob = readerJob
+            val exit = try {
+                runCatching { p.waitFor() }.getOrNull()
+            } finally {
+                withContext(NonCancellable) {
+                    val drained = withTimeoutOrNull(1500L) {
+                        readerJob.join()
+                        true
+                    } ?: false
+                    if (!drained) {
+                        closing.set(true)
+                        readerJob.cancel()
+                    }
+                    // 无论 readerJob 是否提前取消（如协程取消导致未进入 .use），均无条件关闭流避免 FD 泄漏。
+                    runCatching { outStream?.close() }
+                    runCatching { errStream?.close() }
+                    if (pumpJob === readerJob) pumpJob = null
+                    if (outputStreamOpened.getAndSet(false)) {
+                        runCatching { p.outputStream.close() }
+                    }
+                    if (process === p) process = null
+                }
+            }
+            finishEngineSession(engine, launch, exit, null)
+        }
+    }
+
+    private fun finishEngineSession(engine: AcquireEngine, launch: EngineLaunch?, exit: Int?, error: String?) {
+        val current = _state.value.session
+        val success = error == null && exit != null && launch != null && exit in launch.successExitCodes
+        val phase = when {
+            error != null -> SessionPhase.FAILED
+            stopRequested -> SessionPhase.STOPPED
+            success -> SessionPhase.SUCCESS
+            else -> SessionPhase.FAILED
+        }
+        _state.update {
+            it.copy(
+                session = current.copy(phase = phase, exitCode = exit, finishedAt = System.currentTimeMillis()),
+                chain = if (phase == SessionPhase.SUCCESS) {
+                    // 仅推进到「执行内核提权」完成；permissive 留待 openRootShellAfterVerify 实测通过后再置位落盘，
+                    // 避免验证期进度提前显示 3/3 或进程被回收后误触 hasRootBefore。
+                    ChainProgress(stage0 = true, bridge = true, hook = true, permissive = false, rootShell = false)
+                } else {
+                    it.chain
+                },
+            )
+        }
+        if (phase != SessionPhase.SUCCESS) {
+            _state.value.let { saveProgress(it.chain, it.stage0Skipped) }
+        }
+        when (phase) {
+            SessionPhase.SUCCESS -> {
+                appendLog("[${engine.label}] 引擎执行成功 (exit $exit)", LogLevel.SUCCESS)
+                if (oneClickFlow && !stopRequested) {
+                    appendLog("[${engine.label}] 提权步骤已完成，正在确认 Root 权限…", LogLevel.INFO)
+                    _state.update { it.copy(toast = "步骤已完成，正在确认 Root 权限…", oneClickActive = true) }
+                    verifyJob?.cancel()
+                    verifyJob = viewModelScope.launch(Dispatchers.IO) { openRootShellAfterVerify(engine) }
+                } else {
+                    oneClickFlow = false
+                    _state.update { it.copy(oneClickActive = false) }
+                }
+            }
+            SessionPhase.STOPPED -> {
+                appendLog("■ 会话已停止", LogLevel.WARN)
+                appendLog("⚠ 监督器已停止，但后台提权进程可能仍在运行；请勿立刻并发启动第二次提权，如需彻底清理请重启手机。", LogLevel.WARN)
+                if (oneClickFlow) {
+                    oneClickFlow = false
+                    _state.update { it.copy(oneClickActive = false) }
+                }
+                checkRoot(announce = false)
+            }
+            else -> {
+                appendLog("✗ [${engine.label}] 提权未完成 (exit ${exit ?: "?"}) ${error ?: ""}".trim(), LogLevel.ERROR)
+                appendLog("ℹ 可在控制台切换其他取 Root 引擎后重试，或改用内置方案；不会自动回退内置 Stage 1。", LogLevel.WARN)
+                oneClickFlow = false
+                _state.update {
+                    it.copy(
+                        oneClickActive = false,
+                        toast = "${engine.label} 引擎未完成：${error ?: "exit ${exit ?: "?"}"}，可查看日志或切换引擎",
+                    )
+                }
+                checkRoot(announce = false)
+            }
+        }
     }
 
     // ───────────────────────── 恢复系统状态（自动判断 + 确认后重启） ─────────────────────────
@@ -687,8 +876,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         // Root 生效后即使 Shizuku/Shevery 已断开，也应能打开恢复流程并通过本机 su 重启手机；
-        // 同时用 backend.ready() 兜底，避免 Shizuku 刚启动尚未回调时误拒。
-        if (!s.shell.ready && !backend.ready() && !s.root.available && !localSu.ready()) {
+        // 离线但本地外部目录已存在 UHIDRoot PARKED 文件时也允许打开弹层提示用户手动重启。
+        val hasLocalPark = AcquireEngineRunner.hasLocalUhidParkFile(getApplication())
+        if (!s.shell.ready && !backend.ready() && !s.root.available && !localSu.ready() && !hasLocalPark) {
             _state.update { it.copy(toast = "恢复需要先连接 Shell 通道：请启动并授权 Shevery / Shizuku") }
             return
         }
@@ -719,17 +909,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (!_state.value.restoreCheck.visible) return@launch
 
+            val parkVerdict = withTimeoutOrNull(12_000L) {
+                AcquireEngineRunner.checkUhidParkState(getApplication(), backend, shellReady)
+            }
+            if (!_state.value.restoreCheck.visible) return@launch
+
             val rebootNeeded = rootStatus?.available == true
+            val uhidParked = !rebootNeeded && parkVerdict == AcquireEngineRunner.ParkVerdict.BLOCKED_PARKED
             val uncertain = when {
                 rootStatus == null -> true
-                rebootNeeded -> false
+                rebootNeeded || uhidParked -> false
                 // 未获取到 Root 且无 Shell 通道时，无法检测 /data/local/tmp/dwroot 与 uid 2000 侧 Root，
                 // 必须判为无法判断，避免误报「系统已是干净状态」。
                 !shellReady -> true
+                parkVerdict == null || parkVerdict == AcquireEngineRunner.ParkVerdict.BLOCKED_CHECK_ERROR -> true
                 else -> dep == null || dep.error != null
             }
             val runtimePresent = !uncertain && shellReady && dep?.runtimePresent == true
-            val stage0Orphan = !uncertain && !rebootNeeded && shellReady && dep?.stage0Orphan == true
+            val stage0Orphan = !uncertain && !rebootNeeded && !uhidParked && shellReady && dep?.stage0Orphan == true
+            val canAutoReboot = shellReady || rebootNeeded || localSu.ready()
             _state.update { st ->
                 if (!st.restoreCheck.visible) st else st.copy(
                     restoreCheck = st.restoreCheck.copy(
@@ -738,6 +936,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         rebootNeeded = rebootNeeded,
                         runtimePresent = runtimePresent,
                         stage0Orphan = stage0Orphan,
+                        uhidParked = uhidParked,
+                        canAutoReboot = canAutoReboot,
                     ),
                 )
             }
@@ -906,7 +1106,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 else -> ChainProgress()
             }
             it.copy(
-                session = SessionState(phase = SessionPhase.PREPARING, action = action, startedAt = System.currentTimeMillis()),
+                session = SessionState(
+                    phase = SessionPhase.PREPARING,
+                    action = action,
+                    engine = if (action == ExploitAction.FULL) AcquireEngine.BUILTIN else null,
+                    startedAt = System.currentTimeMillis(),
+                ),
                 chain = nextChain,
                 oneClickActive = oneClick,
                 stage0Skipped = if (keepRootProgress) it.stage0Skipped else stage0Skipped,
@@ -1001,8 +1206,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             _state.update { it.copy(session = it.session.copy(phase = SessionPhase.RUNNING)) }
+            val outStream = runCatching { p.inputStream }.getOrNull()
+            val errStream = runCatching { p.errorStream }.getOrNull()
             val readerJob = launch(Dispatchers.IO) {
-                pump(p, action)
+                pump(outStream, errStream, action)
             }
             pumpJob = readerJob
             val exit = try {
@@ -1018,9 +1225,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     } ?: false
                     if (!drained) {
                         readerJob.cancel()
-                        runCatching { p.inputStream.close() }
-                        runCatching { p.errorStream.close() }
                     }
+                    runCatching { outStream?.close() }
+                    runCatching { errStream?.close() }
                     if (pumpJob === readerJob) pumpJob = null
                     if (outputStreamOpened.getAndSet(false)) {
                         runCatching { p.outputStream.close() }
@@ -1032,13 +1239,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun pump(p: Process, action: ExploitAction) = coroutineScope {
+    private suspend fun pump(outStream: InputStream?, errStream: InputStream?, action: ExploitAction) = coroutineScope {
         val outReader = launch(Dispatchers.IO) {
-            pumpStdout(p, action)
+            if (outStream != null) pumpStdout(outStream, action)
         }
         val errReader = launch(Dispatchers.IO) {
+            if (errStream == null) return@launch
             runCatching {
-                p.errorStream.bufferedReader().use { reader ->
+                errStream.bufferedReader().use { reader ->
                     while (true) {
                         val line = reader.readLine() ?: break
                         handleProcessLine(line, action)
@@ -1051,14 +1259,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
+     * 第三方引擎会话的纯日志读取：与 [pump] 不同，这里只做纯文本着色并追加到控制台，绝不交给 [handleProcessLine]，
+     * 避免引擎脚本输出里恰好出现的 `[stage0]`、`[root]` 等字样误触发内置链路的进度/阶段推进或自动回退逻辑。
+     */
+    private suspend fun pumpEngine(
+        outStream: InputStream?,
+        errStream: InputStream?,
+        engine: AcquireEngine,
+        closing: AtomicBoolean,
+    ) = coroutineScope {
+        val outReader = launch(Dispatchers.IO) { drainEngineStream(outStream, engine, "stdout", closing) }
+        val errReader = launch(Dispatchers.IO) { drainEngineStream(errStream, engine, "stderr", closing) }
+        outReader.join()
+        errReader.join()
+    }
+
+    private fun classifyEngineLine(line: String): LogLevel {
+        val t = line.trim()
+        return when {
+            t.startsWith("[done]", true) -> LogLevel.SUCCESS
+            t.startsWith("[fail]", true) -> LogLevel.ERROR
+            t.startsWith("[warn]", true) -> LogLevel.WARN
+            t.startsWith("[i]", true) -> LogLevel.INFO
+            else -> classify(line)
+        }
+    }
+
+    private fun drainEngineStream(stream: InputStream?, engine: AcquireEngine, name: String, closing: AtomicBoolean) {
+        if (stream == null) return
+        runCatching {
+            stream.bufferedReader().use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    val text = stripAnsi(line).trimEnd('\r')
+                    if (text.isNotEmpty()) appendLog(text, classifyEngineLine(text))
+                }
+            }
+        }.onFailure { t ->
+            if (!stopRequested && !closing.get()) appendLog("[${engine.label}] $name 读取异常: ${t.message}", LogLevel.WARN)
+        }
+    }
+
+    /**
      * 读取 stdout。交互式 root shell（full）的提示符如 ":/ # " 不带换行，
      * 用 readLine() 会一直憋到用户输入下一条命令才显示，所以这里按块读取：
      * 完整行按换行切分；若残留片段以 "# " / "$ " 结尾则视为提示符立即输出。
      * 通过管道启动的 su（ROOT_SU）没有 tty，不会打印提示符，但命令输出仍按行返回。
      */
-    private fun pumpStdout(p: Process, action: ExploitAction) {
+    private fun pumpStdout(outStream: InputStream, action: ExploitAction) {
         runCatching {
-            p.inputStream.bufferedReader().use { reader ->
+            outStream.bufferedReader().use { reader ->
                 val buf = CharArray(2048)
                 val pending = StringBuilder()
                 while (true) {
@@ -1288,7 +1538,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             appendLog("ℹ 提权步骤已执行完成，正在确认 Root 权限…", LogLevel.INFO)
             _state.update { it.copy(toast = "步骤已完成，正在确认 Root 权限…", oneClickActive = true) }
             verifyJob?.cancel()
-            verifyJob = viewModelScope.launch(Dispatchers.IO) { openRootShellAfterVerify() }
+            verifyJob = viewModelScope.launch(Dispatchers.IO) { openRootShellAfterVerify(AcquireEngine.BUILTIN) }
             return
         }
 
@@ -1323,7 +1573,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * 一键流程的收尾：发起全新的串行化 root 实测；确认可用则自动打开 Root shell，
      * 否则给出明确提示并把整个流程标记为未完成。
      */
-    private suspend fun openRootShellAfterVerify() {
+    private suspend fun openRootShellAfterVerify(engine: AcquireEngine = AcquireEngine.BUILTIN) {
         fun cancelled(): Boolean = !oneClickFlow || stopRequested
         if (cancelled()) {
             _state.update { it.copy(oneClickActive = false) }
@@ -1335,6 +1585,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         if (root.available) {
+            _state.update {
+                it.copy(
+                    chain = it.chain.copy(bridge = true, hook = true, permissive = true),
+                )
+            }
+            _state.value.let { saveProgress(it.chain, it.stage0Skipped) }
             val uidLabel = root.uidLine?.takeIf { it.isNotBlank() } ?: "uid=0(root)"
             appendLog("✓ Root 权限已确认：$uidLabel · SELinux ${root.selinuxLabel}", LogLevel.SUCCESS)
             appendLog("✓ 正在打开 Root shell…（输入 exit 或点停止按钮结束）", LogLevel.SUCCESS)
@@ -1349,11 +1605,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             startSession(ExploitAction.ROOT_SU, oneClick = false)
         } else {
             appendLog("⚠ 提权步骤已执行完成，但 Root 检测未通过：${root.detail ?: "未获取 root"}", LogLevel.WARN)
-            appendLog("ℹ 请查看上方日志。保持手机解锁后可再点一次「一键提权」重试。", LogLevel.WARN)
+            val hint = when (engine) {
+                AcquireEngine.UHIDROOT ->
+                    "ℹ 请查看上方日志。UHIDRoot 本次开机可能已写入 PARKED 护栏，请重启手机后再试，或切换其他取 Root 引擎。"
+                AcquireEngine.BUILTIN ->
+                    "ℹ 请查看上方日志。保持手机解锁后可再点一次「一键提权」重试。"
+                else ->
+                    "ℹ 请查看上方日志，按提示处理后重试，或切换其他取 Root 引擎。"
+            }
+            appendLog(hint, LogLevel.WARN)
             _state.update { it.copy(toast = "Root 检测未通过，请查看控制台日志", oneClickActive = false) }
             oneClickFlow = false
             // 整个一键流程判定为未完成，避免首页显示「任务完成」造成误解
-            _state.update { it.copy(session = it.session.copy(phase = SessionPhase.FAILED)) }
+            // 同时回滚已落盘的 4/4 进度：引擎退出码成功但 Root 实测没过时，首页/控制台不能继续显示全部达成
+            _state.update {
+                it.copy(
+                    session = it.session.copy(phase = SessionPhase.FAILED),
+                    chain = ChainProgress(),
+                )
+            }
+            _state.value.let { saveProgress(it.chain, it.stage0Skipped) }
         }
     }
 
@@ -1393,8 +1664,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     oneClickActive = false,
                     session = it.session.copy(phase = SessionPhase.STOPPED, finishedAt = System.currentTimeMillis()),
+                    chain = if (it.root.available) it.chain else ChainProgress(),
                 )
             }
+            _state.value.let { saveProgress(it.chain, it.stage0Skipped) }
             return
         }
         if (stopRequested) return

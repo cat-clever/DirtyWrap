@@ -31,12 +31,16 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -63,6 +67,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.dirtywrap.app.core.AcquireEngine
 import com.dirtywrap.app.core.ExploitAction
 import com.dirtywrap.app.core.LogEntry
 import com.dirtywrap.app.core.LogLevel
@@ -185,17 +190,24 @@ fun ConsoleScreen(
     onRunAction: (ExploitAction) -> Unit,
     onConnect: () -> Unit,
     onCheckRoot: () -> Unit,
+    onSelectEngine: (AcquireEngine) -> Unit,
 ) {
     val session = state.session
     val logs = state.logs
     val listState = rememberLazyListState()
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
     var input by rememberSaveable { mutableStateOf("") }
+    var engineMenu by remember { mutableStateOf(false) }
+    val engineLocked = session.busy || state.oneClickActive
     var forceScrollSeq by remember { mutableIntStateOf(0) }
     val canInput = session.canInput
     val status = LocalStatusColors.current
     val sColor = sessionColor(state, status, MaterialTheme.colorScheme.onSurfaceVariant)
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+
+    LaunchedEffect(engineLocked) {
+        if (engineLocked) engineMenu = false
+    }
 
     val isNearBottom by remember {
         derivedStateOf {
@@ -281,6 +293,88 @@ fun ConsoleScreen(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+
+        // ── 取 Root 引擎选择（仅「一键提权」使用；会话进行中锁定） ──
+        Row(
+            Modifier.fillMaxWidth().padding(bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "取 Root 引擎",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(8.dp))
+            Box {
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(
+                            if (engineLocked) MaterialTheme.colorScheme.surfaceContainerHigh
+                            else MaterialTheme.colorScheme.primaryContainer
+                        )
+                        .clickable(enabled = !engineLocked) { engineMenu = true }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        state.acquireEngine.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (engineLocked) MaterialTheme.colorScheme.onSurfaceVariant
+                        else MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Icon(
+                        Icons.Rounded.ArrowDropDown,
+                        contentDescription = "切换取 Root 引擎",
+                        tint = if (engineLocked) MaterialTheme.colorScheme.onSurfaceVariant
+                        else MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                DropdownMenu(
+                    expanded = engineMenu && !engineLocked,
+                    onDismissRequest = { engineMenu = false },
+                ) {
+                    AcquireEngine.entries.forEach { e ->
+                        val selected = e == state.acquireEngine
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text(
+                                        e.label,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (selected) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        e.summary,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            },
+                            trailingIcon = if (selected) {
+                                {
+                                    Icon(
+                                        Icons.Rounded.Check,
+                                        contentDescription = "当前选中",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            onClick = {
+                                engineMenu = false
+                                onSelectEngine(e)
+                            },
+                        )
+                    }
+                }
+            }
         }
 
         // ── 终端窗口 ──
@@ -479,7 +573,11 @@ fun ConsoleScreen(
                 }
                 else -> {
                     Text(
-                        "自动尝试可用方案，成功后直接打开 Root shell",
+                        if (state.acquireEngine == AcquireEngine.BUILTIN) {
+                            "自动尝试可用方案，成功后直接打开 Root shell"
+                        } else {
+                            "使用「${state.acquireEngine.label}」引擎提权，成功后直接打开 Root shell"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(start = 4.dp, bottom = 6.dp),

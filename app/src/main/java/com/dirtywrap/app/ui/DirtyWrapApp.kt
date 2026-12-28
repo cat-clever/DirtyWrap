@@ -88,6 +88,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.dirtywrap.app.core.AcquireEngine
 import com.dirtywrap.app.core.ExploitAction
 import com.dirtywrap.app.core.RestoreDialogState
 import com.dirtywrap.app.core.RootInspector
@@ -177,6 +178,7 @@ private fun FloatingNavBar(current: DwTab, onSelect: (DwTab) -> Unit) {
 private fun ConfirmFullSheet(
     hasRootBefore: Boolean,
     serviceIsRoot: Boolean,
+    engine: AcquireEngine,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
@@ -200,7 +202,11 @@ private fun ConfirmFullSheet(
                 Spacer(Modifier.width(12.dp))
                 Column {
                     Text("一键获取 Root 权限", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.onSurface)
-                    Text("自动选择可用方案 · 无需手动操作", style = MaterialTheme.typography.labelMedium, color = status.ok)
+                    Text(
+                        if (engine == AcquireEngine.BUILTIN) "自动选择可用方案 · 无需手动操作" else "当前引擎：${engine.label}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = status.ok,
+                    )
                 }
             }
             Spacer(Modifier.height(16.dp))
@@ -213,9 +219,15 @@ private fun ConfirmFullSheet(
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                SheetBullet("尝试", "自动使用标准方案，为本机建立提权所需的环境。")
-                SheetBullet("兼容", "如果标准方案在本机不适用，会自动切换到备用方案继续，全程不需要你手动处理。")
-                SheetBullet("完成", "自动加载内核模块、确认 Root 权限，并打开 Root 命令行。提权只在本次开机有效，重启后自动恢复。")
+                if (engine == AcquireEngine.BUILTIN) {
+                    SheetBullet("尝试", "自动使用标准方案，为本机建立提权所需的环境。")
+                    SheetBullet("兼容", "如果标准方案在本机不适用，会自动切换到备用方案继续，全程不需要你手动处理。")
+                    SheetBullet("完成", "自动加载内核模块、确认 Root 权限，并打开 Root 命令行。提权只在本次开机有效，重启后自动恢复。")
+                } else {
+                    SheetBullet("引擎", "使用「${engine.label}」引擎：按本机内核挑选随包内置的配置档与二进制，经 Shell 通道暂存后运行。")
+                    SheetBullet("注意", "该引擎不会自动切换到其他方案；失败时请查看日志，或回到控制台切换引擎 / 改回 DirtyWrap 内置重试。")
+                    SheetBullet("完成", "成功后自动确认 Root 权限，并打开 Root 命令行。提权只在本次开机有效，重启后自动恢复。")
+                }
             }
             if (hasRootBefore) {
                 Spacer(Modifier.height(12.dp))
@@ -231,7 +243,14 @@ private fun ConfirmFullSheet(
                     Icon(Icons.Rounded.Info, contentDescription = null, tint = status.info, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        "运行通道已经是 Root 身份：会自动跳过第一步，直接完成剩余提权，然后为你打开 Root shell。",
+                        when (engine) {
+                            AcquireEngine.BUILTIN ->
+                                "运行通道已经是 Root 身份：会自动跳过第一步，直接完成剩余提权，然后为你打开 Root shell。"
+                            AcquireEngine.LSPRIVILEGE ->
+                                "运行通道已经是 Root 身份：LSPrivilege 检测到当前已是 uid 0 时会跳过利用并直接退出（exit 2）；若系统尚未加载 KernelSU / su，请先改用 DirtyWrap 内置或其它引擎。"
+                            else ->
+                                "运行通道已经是 Root 身份：将直接使用「${engine.label}」引擎执行提权，然后为你打开 Root shell。"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = status.info,
                     )
@@ -316,6 +335,7 @@ private fun RestoreSheet(
         check.preparing -> status.info
         check.uncertain -> status.warn
         check.rebootNeeded -> status.warn
+        check.uhidParked -> status.warn
         check.stage0Orphan -> status.warn
         check.runtimePresent -> status.info
         else -> status.ok
@@ -324,9 +344,10 @@ private fun RestoreSheet(
         check.preparing -> "正在检测 Root 权限与临时文件，请稍候"
         check.uncertain -> "检测未完成，暂时无法判断是否需要重启"
         check.rebootNeeded -> "检测到 Root 权限仍然有效"
+        check.uhidParked -> "检测到 UHIDRoot PARKED 护栏标记"
         check.stage0Orphan -> "检测到标准方案通道残留，但缺少有效快照"
         check.runtimePresent -> "检测到标准方案的 iptables 快照残留"
-        else -> "未检测到 Root 或标准方案残留"
+        else -> "未检测到 Root 或残留状态"
     }
 
     ModalBottomSheet(
@@ -365,7 +386,7 @@ private fun RestoreSheet(
                             color = accent,
                             strokeWidth = 2.dp,
                         )
-                        check.rebootNeeded || check.stage0Orphan -> Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = accent, modifier = Modifier.size(24.dp))
+                        check.rebootNeeded || check.uhidParked || check.stage0Orphan -> Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = accent, modifier = Modifier.size(24.dp))
                         check.uncertain -> Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = accent, modifier = Modifier.size(24.dp))
                         check.runtimePresent -> Icon(Icons.Rounded.Restore, contentDescription = null, tint = accent, modifier = Modifier.size(24.dp))
                         else -> Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = accent, modifier = Modifier.size(24.dp))
@@ -419,6 +440,23 @@ private fun RestoreSheet(
                         }
                         Text(
                             "点击「恢复并重启手机」后会再请你确认一次；确认后手机会立即重启，未保存的内容可能丢失。重启后 Root 与 su 失效，系统恢复到本次开机前的状态；需要时可以重新提权。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = scheme.onSurfaceVariant,
+                        )
+                    }
+                    check.uhidParked -> {
+                        Text("建议重启手机以恢复系统状态", style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
+                        Text(
+                            "当前没有检测到 Root，但检测到 UHIDRoot 在本次开机写下了 PARKED 护栏标记（说明已运行过或中途停止，可能仍有驻留状态）。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = scheme.onSurfaceVariant,
+                        )
+                        Text(
+                            if (check.canAutoReboot) {
+                                "同一次开机内再次运行 UHIDRoot 会被护栏拒绝。重启手机后系统会恢复原状，护栏标记也会自动失效。"
+                            } else {
+                                "同一次开机内再次运行 UHIDRoot 会被护栏拒绝。当前未连接 Shell 通道且无 Root，无法自动重启；请长按电源键手动重启手机，重启后护栏标记会自动失效。"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = scheme.onSurfaceVariant,
                         )
@@ -553,7 +591,17 @@ private fun RestoreSheet(
                         )
                     }
                 }
-                check.stage0Orphan -> {
+                check.uhidParked && !check.canAutoReboot -> {
+                    PillButton(
+                        text = "知道了（请手动重启）",
+                        onClick = { hideThen(onDismiss) },
+                        modifier = Modifier.fillMaxWidth(),
+                        container = scheme.surfaceContainerHighest,
+                        contentColor = scheme.onSurface,
+                        height = 52.dp,
+                    )
+                }
+                check.uhidParked || check.stage0Orphan -> {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                         PillButton(
                             text = "取消",
@@ -704,6 +752,14 @@ private fun RebootConfirmContent(
             if (check.rebootNeeded && rootSummary.isNotBlank()) {
                 Spacer(Modifier.height(12.dp))
                 Text("当前 Root：$rootSummary", style = MaterialTheme.typography.bodySmall, color = status.warn)
+            }
+            if (check.uhidParked) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "重启后本次开机的 UHIDRoot PARKED 护栏与驻留状态会一并清除。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                )
             }
             if (check.runtimePresent) {
                 Spacer(Modifier.height(6.dp))
@@ -1041,6 +1097,7 @@ fun DirtyWrapApp(vm: MainViewModel) {
                     onRunAction = { triggerAction(it) },
                     onConnect = { vm.requestShellPermission() },
                     onCheckRoot = { vm.checkRoot() },
+                    onSelectEngine = { vm.setAcquireEngine(it) },
                 )
                 DwTab.SETTINGS -> SettingsScreen(
                     state = state,
@@ -1082,6 +1139,7 @@ fun DirtyWrapApp(vm: MainViewModel) {
                 state.chain.permissive ||
                 state.device.selinuxEnforcing == false,
             serviceIsRoot = state.shell.uid == 0,
+            engine = state.acquireEngine,
             onDismiss = { showConfirm = false },
             onConfirm = {
                 showConfirm = false
@@ -1115,8 +1173,8 @@ private fun DwSnackbar(data: SnackbarData) {
     val message = data.visuals.message
     val status = LocalStatusColors.current
     val colors = MaterialTheme.colorScheme
-    val errorWords = listOf("失败", "异常", "错误", "无法", "不可用", "不支持", "拒绝", "断开", "超时", "不足", "未就绪", "未通过", "未完成")
-    val okWords = listOf("成功", "已复制", "已重启", "已连接", "已获取", "完成", "就绪", "已校验", "已部署", "已删除", "已恢复", "已保存", "已释放", "已开启", "已关闭", "已隐藏", "已清理", "已注册", "已允许", "已撤销", "已启用", "已禁用", "已标记", "已切换", "已是最新", "发现新版本", "已发起")
+    val errorWords = listOf("失败", "异常", "错误", "无法", "不可用", "不支持", "拒绝", "断开", "超时", "不足", "未就绪", "未通过", "未完成", "未成功")
+    val okWords = listOf("成功", "已复制", "已重启", "已连接", "已获取", "已完成", "安装完成", "执行完成", "重载完成", "操作完成", "就绪", "已校验", "已部署", "已删除", "已恢复", "已保存", "已释放", "已开启", "已关闭", "已隐藏", "已清理", "已注册", "已允许", "已撤销", "已启用", "已禁用", "已标记", "已切换", "已是最新", "发现新版本", "已发起")
     val warnWords = listOf("请", "需要", "先", "稍候", "建议", "注意", "只能", "取消", "未")
     val (label, accent, icon) = when {
         message.contains("正在") && !message.contains("成功") && !message.contains("失败") ->

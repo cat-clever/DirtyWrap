@@ -117,9 +117,13 @@ suspend fun ShellBackend.exec(command: String, timeoutMs: Long = 15_000L): Shell
         val done = AtomicBoolean(false)
         val out = StringBuffer()
         val err = StringBuffer()
+        // ShizukuRemoteProcess.getErrorStream() 未做缓存，每次调用都会跨 Binder dup 新 fd；
+        // 这里只取一次输入/错误流引用，确保读线程与取消/超时/finally 关闭的是同一个 fd。
+        val inputStream = runCatching { process.inputStream }.getOrNull()
+        val errorStream = runCatching { process.errorStream }.getOrNull()
         val outReader = Thread {
             runCatching {
-                process.inputStream.bufferedReader().use { reader ->
+                inputStream?.bufferedReader()?.use { reader ->
                     reader.forEachLine { out.append(it).append('\n') }
                 }
             }
@@ -129,7 +133,7 @@ suspend fun ShellBackend.exec(command: String, timeoutMs: Long = 15_000L): Shell
         }
         val errReader = Thread {
             runCatching {
-                process.errorStream.bufferedReader().use { reader ->
+                errorStream?.bufferedReader()?.use { reader ->
                     reader.forEachLine { err.append(it).append('\n') }
                 }
             }
@@ -148,8 +152,8 @@ suspend fun ShellBackend.exec(command: String, timeoutMs: Long = 15_000L): Shell
                     if (done.compareAndSet(false, true)) {
                         runCatching { process.destroy() }
                         if (process.isProcessAlive()) runCatching { process.destroyForcibly() }
-                        runCatching { process.inputStream.close() }
-                        runCatching { process.errorStream.close() }
+                        runCatching { inputStream?.close() }
+                        runCatching { errorStream?.close() }
                         if (process !is ShizukuRemoteProcess) {
                             runCatching { process.outputStream.close() }
                         }
@@ -171,8 +175,8 @@ suspend fun ShellBackend.exec(command: String, timeoutMs: Long = 15_000L): Shell
                 if (!finished) {
                     runCatching { process.destroy() }
                     if (process.isProcessAlive()) runCatching { process.destroyForcibly() }
-                    runCatching { process.inputStream.close() }
-                    runCatching { process.errorStream.close() }
+                    runCatching { inputStream?.close() }
+                    runCatching { errorStream?.close() }
                 }
                 if (isActive) {
                     runCatching { outReader.join(800) }
@@ -194,8 +198,8 @@ suspend fun ShellBackend.exec(command: String, timeoutMs: Long = 15_000L): Shell
                     runCatching { process.destroy() }
                     if (process.isProcessAlive()) runCatching { process.destroyForcibly() }
                 }
-                runCatching { process.inputStream.close() }
-                runCatching { process.errorStream.close() }
+                runCatching { inputStream?.close() }
+                runCatching { errorStream?.close() }
                 if (process !is ShizukuRemoteProcess) {
                     runCatching { process.outputStream.close() }
                 }

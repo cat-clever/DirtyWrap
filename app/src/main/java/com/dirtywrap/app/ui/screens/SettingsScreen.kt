@@ -75,6 +75,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.dirtywrap.app.BuildConfig
+import com.dirtywrap.app.core.AcquireEngine
 import com.dirtywrap.app.core.AppUpdater
 import com.dirtywrap.app.core.ExploitAction
 import com.dirtywrap.app.core.ThemeMode
@@ -817,10 +818,14 @@ fun SettingsScreen(
                         }
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(action.title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(action.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            val isThirdPartyFull = action == ExploitAction.FULL && state.acquireEngine != AcquireEngine.BUILTIN
+                            val displayTitle = if (isThirdPartyFull) "${action.title}（${state.acquireEngine.label}）" else action.title
+                            val displayDesc = if (isThirdPartyFull) "${state.acquireEngine.summary}（不会自动回退内置方案）" else action.description
+                            val displayCmd = if (isThirdPartyFull) "engine:${state.acquireEngine.key}" else action.commandLine
+                            Text(displayTitle, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(displayDesc, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             Spacer(Modifier.height(3.dp))
-                            MonoText("$ ${action.commandLine}", color = status.ok.copy(alpha = 0.85f), size = 11.sp)
+                            MonoText("$ $displayCmd", color = status.ok.copy(alpha = 0.85f), size = 11.sp)
                         }
                         Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (rowReady) 0.7f else 0.35f), modifier = Modifier.size(18.dp))
                     }
