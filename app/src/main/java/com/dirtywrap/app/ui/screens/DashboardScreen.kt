@@ -761,7 +761,7 @@ fun DashboardScreen(
             }
         }
         item {
-            GhostButton(text = "高级选项与全部说明", onClick = onInputAction, modifier = Modifier.fillMaxWidth(), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            GhostButton(text = "设置、更新与高级选项", onClick = onInputAction, modifier = Modifier.fillMaxWidth(), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

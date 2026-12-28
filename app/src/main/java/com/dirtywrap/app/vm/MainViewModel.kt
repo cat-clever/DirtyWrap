@@ -4,20 +4,28 @@ import android.app.Application
 import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.dirtywrap.app.BuildConfig
+import com.dirtywrap.app.core.AppUpdater
 import com.dirtywrap.app.core.ChainProgress
 import com.dirtywrap.app.core.DeployResult
 import com.dirtywrap.app.core.DeviceInfo
 import com.dirtywrap.app.core.DeviceInspector
 import com.dirtywrap.app.core.ExploitAction
-import com.dirtywrap.app.core.LogEntry
-import com.dirtywrap.app.core.LogLevel
 import com.dirtywrap.app.core.KsuFeatureIds
+import com.dirtywrap.app.core.KsuModule
+import com.dirtywrap.app.core.KsuModuleManager
 import com.dirtywrap.app.core.KsuNative
 import com.dirtywrap.app.core.LocalSuBackend
+import com.dirtywrap.app.core.LogEntry
+import com.dirtywrap.app.core.LogLevel
 import com.dirtywrap.app.core.ManagedApp
+import com.dirtywrap.app.core.ModuleManagerState
+import com.dirtywrap.app.core.ModuleOpSession
 import com.dirtywrap.app.core.PayloadDeployment
 import com.dirtywrap.app.core.PayloadStore
 import com.dirtywrap.app.core.RestoreDialogState
@@ -31,8 +39,12 @@ import com.dirtywrap.app.core.ShellChannel
 import com.dirtywrap.app.core.ShellResult
 import com.dirtywrap.app.core.ShizukuBackend
 import com.dirtywrap.app.core.ThemeMode
+import com.dirtywrap.app.core.UpdatePhase
+import com.dirtywrap.app.core.UpdateState
 import com.dirtywrap.app.core.exec
 import com.dirtywrap.app.core.isProcessAlive
+import java.io.File
+import java.io.FileOutputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -75,12 +87,18 @@ data class UiState(
     val themeMode: ThemeMode = ThemeMode.DARK,
     val dynamicColor: Boolean = false,
     val keepScreenOn: Boolean = true,
-    /** 部署目录与上游运行目录的当前状态（更多 → 本地部署） */
+    /** 部署目录与上游运行目录的当前状态（设置 → 本地部署） */
     val deployment: PayloadDeployment = PayloadDeployment(),
     /** 「恢复系统状态」确认弹层：检测中 / 需重启 / 可 restore / 已干净 / 无法判断 */
     val restoreCheck: RestoreDialogState = RestoreDialogState(),
     /** Root 管理（应用授权 / 隐藏痕迹） */
     val rootManager: RootManagerState = RootManagerState(),
+    /** KernelSU 模块管理 */
+    val modules: ModuleManagerState = ModuleManagerState(),
+    /** 应用更新（GitHub Releases + 可选加速代理） */
+    val update: UpdateState = UpdateState(),
+    /** 无 Root 时等待系统安装器拉起的本地 APK 路径 */
+    val pendingSystemInstallApk: String? = null,
     val toast: String? = null,
 )
 
@@ -95,6 +113,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         const val KEY_KSU_REGISTERED = "ksu_manager_registered"
         const val KEY_TAB = "last_tab"
         const val KEY_ROOT_EXCLUDE_SYSTEM = "root_exclude_system"
+        const val KEY_UPDATE_PROXY = "update_proxy_url"
         /** 提权进度持久化（同一次开机内跨进程保留；重启后 boot_id 变化自动作废） */
         const val KEY_CHAIN_BOOT = "chain_boot_id"
         const val KEY_CHAIN_STATE = "chain_state"
@@ -161,6 +180,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val rootManagerRefreshPending = AtomicBoolean(false)
     private val rootManagerActivating = AtomicBoolean(false)
     private val restartingApp = AtomicBoolean(false)
+    private val moduleLoading = AtomicBoolean(false)
+    private val moduleRefreshPending = AtomicBoolean(false)
+    private val softRebootRunning = AtomicBoolean(false)
     private val inputMutex = Mutex()
     private val rootCheckMutex = Mutex()
     private val deploymentMutex = Mutex()
@@ -189,6 +211,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var pumpJob: Job? = null
     private var restoreJob: Job? = null
     private var verifyJob: Job? = null
+    private var moduleOpJob: Job? = null
+    private var updateJob: Job? = null
 
     private val binderReceived = Shizuku.OnBinderReceivedListener {
         viewModelScope.launch(Dispatchers.IO) {
@@ -250,6 +274,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 rootManager = it.rootManager.copy(
                     excludeSystem = prefs.getBoolean(KEY_ROOT_EXCLUDE_SYSTEM, false),
                 ),
+                update = it.update.copy(
+                    proxyUrl = prefs.getString(KEY_UPDATE_PROXY, "") ?: "",
+                ),
             )
         }
 
@@ -272,6 +299,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
         restoreJob?.cancel()
         verifyJob?.cancel()
+        moduleOpJob?.cancel()
+        updateJob?.cancel()
         runCatching { Shizuku.removeBinderReceivedListener(binderReceived) }
         runCatching { Shizuku.removeBinderDeadListener(binderDead) }
         runCatching { Shizuku.removeRequestPermissionResultListener(permissionListener) }
@@ -1822,6 +1851,871 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val der = sigs?.firstOrNull()?.toByteArray() ?: return null
         val hash = MessageDigest.getInstance("SHA-256").digest(der).joinToString("") { "%02x".format(it) }
         return hash to der.size
+    }
+
+    // ───────────────────────── KernelSU 模块管理 ─────────────────────────
+
+    private suspend fun resolveKsudPath(): String? {
+        val res = execSu(KsuModuleManager.LOCATE_KSUD_SCRIPT, 10_000L)
+        if (res.exitCode != 0 || res.timedOut) return null
+        return res.stdout.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
+    }
+
+    private fun openSuStreamProcess(command: String): Process {
+        if (localSu.ready() && (localSuConfirmed.get() || !_state.value.shell.ready)) {
+            return runCatching { localSu.open(command) }.getOrElse { localErr ->
+                if (_state.value.shell.ready) {
+                    backend.open("exec /system/bin/su -c ${shellQuote(command)}")
+                } else {
+                    throw localErr
+                }
+            }
+        }
+        if (_state.value.shell.ready) {
+            return backend.open("exec /system/bin/su -c ${shellQuote(command)}")
+        }
+        return localSu.open(command)
+    }
+
+    /** 将 App 私有缓存文件暴露给 Root 命令（优先直接读取，若因命名空间不可见则通过 su 管道复制到 /data/local/tmp） */
+    private suspend fun stageFileForRoot(localFile: File, remoteFallbackPath: String): Pair<String, Boolean> =
+        withContext(Dispatchers.IO) {
+            val check = execSu("test -r ${shellQuote(localFile.absolutePath)}", 6_000L)
+            if (check.exitCode == 0) {
+                return@withContext localFile.absolutePath to false
+            }
+            val proc = openSuStreamProcess("cat > ${shellQuote(remoteFallbackPath)} && chmod 644 ${shellQuote(remoteFallbackPath)}")
+            try {
+                localFile.inputStream().use { input ->
+                    proc.outputStream.use { out ->
+                        input.copyTo(out, 64 * 1024)
+                        out.flush()
+                    }
+                }
+                val rc = runCatching { proc.waitFor() }.getOrDefault(-1)
+                if (rc != 0) {
+                    error("向临时路径写入文件失败 (exit $rc)")
+                }
+            } finally {
+                runCatching { proc.destroy() }
+            }
+            remoteFallbackPath to true
+        }
+
+    /** 刷新 KernelSU 模块列表（通过 `ksud module list`） */
+    fun refreshModules() {
+        if (!moduleLoading.compareAndSet(false, true)) {
+            moduleRefreshPending.set(true)
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            var rerun = false
+            try {
+                if (!_state.value.root.available) {
+                    _state.update {
+                        it.copy(modules = it.modules.copy(loading = false, loaded = false, error = null))
+                    }
+                    return@launch
+                }
+                _state.update { it.copy(modules = it.modules.copy(loading = true, error = null)) }
+                val ksud = resolveKsudPath()
+                if (ksud == null) {
+                    _state.update {
+                        it.copy(
+                            modules = it.modules.copy(
+                                loading = false,
+                                loaded = true,
+                                ksudPath = null,
+                                modules = emptyList(),
+                                error = "未找到可执行的 ksud（/data/adb/ksud），请先确认临时 Root 提权完整",
+                            ),
+                        )
+                    }
+                    return@launch
+                }
+                val res = execSu(KsuModuleManager.listCmd(ksud), 15_000L)
+                if (res.timedOut) {
+                    _state.update {
+                        it.copy(
+                            modules = it.modules.copy(
+                                loading = false,
+                                loaded = true,
+                                ksudPath = ksud,
+                                error = "读取模块列表超时",
+                            ),
+                        )
+                    }
+                    return@launch
+                }
+                if (res.exitCode != 0 && res.stdout.isBlank()) {
+                    val detail = res.stderr.trim().ifEmpty { "exit ${res.exitCode}" }
+                    _state.update {
+                        it.copy(
+                            modules = it.modules.copy(
+                                loading = false,
+                                loaded = true,
+                                ksudPath = ksud,
+                                error = "读取模块列表失败：$detail",
+                            ),
+                        )
+                    }
+                    return@launch
+                }
+                val parsed = KsuModuleManager.parseModuleListJson(res.stdout)
+                parsed.onSuccess { list ->
+                    _state.update {
+                        it.copy(
+                            modules = it.modules.copy(
+                                loading = false,
+                                loaded = true,
+                                ksudPath = ksud,
+                                modules = list,
+                                error = null,
+                            ),
+                        )
+                    }
+                }.onFailure { err ->
+                    _state.update {
+                        it.copy(
+                            modules = it.modules.copy(
+                                loading = false,
+                                loaded = true,
+                                ksudPath = ksud,
+                                error = err.message ?: "解析模块列表失败",
+                            ),
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                _state.update {
+                    it.copy(
+                        modules = it.modules.copy(
+                            loading = false,
+                            loaded = true,
+                            error = t.message ?: t.javaClass.simpleName,
+                        ),
+                    )
+                }
+            } finally {
+                moduleLoading.set(false)
+                rerun = moduleRefreshPending.getAndSet(false)
+            }
+            if (rerun) refreshModules()
+        }
+    }
+
+    /** 启用或禁用单个 KSU 模块 */
+    fun setModuleEnabled(module: KsuModule, enabled: Boolean) {
+        val ms = _state.value.modules
+        if (!_state.value.root.available || module.id in ms.busyIds || module.remove) return
+        _state.update { it.copy(modules = it.modules.copy(busyIds = it.modules.busyIds + module.id)) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val ksud = ms.ksudPath ?: resolveKsudPath()
+                if (ksud == null) {
+                    _state.update { it.copy(toast = "未检测到 ksud，无法操作模块") }
+                    return@launch
+                }
+                val cmd = if (enabled) KsuModuleManager.enableCmd(ksud, module.id) else KsuModuleManager.disableCmd(ksud, module.id)
+                val res = execSu(cmd, 15_000L)
+                if (res.exitCode == 0 && !res.timedOut) {
+                    val msg = if (enabled) "已启用模块「${module.name}」，软重启后生效" else "已禁用模块「${module.name}」，软重启后生效"
+                    appendLog("[模块] ✓ $msg", LogLevel.SUCCESS)
+                    _state.update {
+                        it.copy(
+                            modules = it.modules.copy(needsReload = true),
+                            toast = msg,
+                        )
+                    }
+                } else {
+                    val detail = res.stderr.trim().ifEmpty { res.stdout.trim() }.ifEmpty { "exit ${res.exitCode}" }
+                    appendLog("[模块] ✗ ${if (enabled) "启用" else "禁用"}「${module.name}」失败：$detail", LogLevel.ERROR)
+                    _state.update { it.copy(toast = "操作失败：${detail.take(80)}") }
+                }
+            } finally {
+                _state.update { it.copy(modules = it.modules.copy(busyIds = it.modules.busyIds - module.id)) }
+                refreshModules()
+            }
+        }
+    }
+
+    /** 标记卸载模块（软重启/重启后生效） */
+    fun uninstallModule(module: KsuModule) {
+        val ms = _state.value.modules
+        if (!_state.value.root.available || module.id in ms.busyIds) return
+        _state.update { it.copy(modules = it.modules.copy(busyIds = it.modules.busyIds + module.id)) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val ksud = ms.ksudPath ?: resolveKsudPath()
+                if (ksud == null) {
+                    _state.update { it.copy(toast = "未检测到 ksud，无法卸载模块") }
+                    return@launch
+                }
+                val res = execSu(KsuModuleManager.uninstallCmd(ksud, module.id), 15_000L)
+                if (res.exitCode == 0 && !res.timedOut) {
+                    val msg = "已标记卸载「${module.name}」，软重启或重启后彻底删除"
+                    appendLog("[模块] ✓ $msg", LogLevel.SUCCESS)
+                    _state.update { it.copy(modules = it.modules.copy(needsReload = true), toast = msg) }
+                } else {
+                    val detail = res.stderr.trim().ifEmpty { res.stdout.trim() }.ifEmpty { "exit ${res.exitCode}" }
+                    appendLog("[模块] ✗ 卸载「${module.name}」失败：$detail", LogLevel.ERROR)
+                    _state.update { it.copy(toast = "卸载失败：${detail.take(80)}") }
+                }
+            } finally {
+                _state.update { it.copy(modules = it.modules.copy(busyIds = it.modules.busyIds - module.id)) }
+                refreshModules()
+            }
+        }
+    }
+
+    /** 撤销待卸载标记 */
+    fun undoUninstallModule(module: KsuModule) {
+        val ms = _state.value.modules
+        if (!_state.value.root.available || module.id in ms.busyIds) return
+        _state.update { it.copy(modules = it.modules.copy(busyIds = it.modules.busyIds + module.id)) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val ksud = ms.ksudPath ?: resolveKsudPath()
+                if (ksud == null) {
+                    _state.update { it.copy(toast = "未检测到 ksud") }
+                    return@launch
+                }
+                val res = execSu(KsuModuleManager.undoUninstallCmd(ksud, module.id), 15_000L)
+                if (res.exitCode == 0 && !res.timedOut) {
+                    val msg = "已撤销卸载「${module.name}」"
+                    appendLog("[模块] ✓ $msg", LogLevel.SUCCESS)
+                    _state.update { it.copy(toast = msg) }
+                } else {
+                    val detail = res.stderr.trim().ifEmpty { res.stdout.trim() }.ifEmpty { "exit ${res.exitCode}" }
+                    appendLog("[模块] ✗ 撤销卸载「${module.name}」失败：$detail", LogLevel.ERROR)
+                    _state.update { it.copy(toast = "撤销失败：${detail.take(80)}") }
+                }
+            } finally {
+                _state.update { it.copy(modules = it.modules.copy(busyIds = it.modules.busyIds - module.id)) }
+                refreshModules()
+            }
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String {
+        val app = getApplication<Application>()
+        return runCatching {
+            app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "module.zip"
+    }
+
+    private fun appendModuleOpLine(line: String) {
+        _state.update { st ->
+            val cur = st.modules.op
+            val nextLines = if (cur.lines.size >= 1200) cur.lines.takeLast(1000) + line else cur.lines + line
+            st.copy(modules = st.modules.copy(op = cur.copy(lines = nextLines)))
+        }
+    }
+
+    /** 从用户选择的 .zip URI 安装 KernelSU 模块，实时流式输出刷入日志 */
+    fun installModuleFromUri(uri: Uri) {
+        if (!_state.value.root.available) {
+            _state.update { it.copy(toast = "请先获取 Root 权限再安装模块") }
+            return
+        }
+        if (_state.value.modules.op.running) {
+            _state.update { it.copy(toast = "已有模块操作正在进行，请稍候") }
+            return
+        }
+        moduleOpJob?.cancel()
+        moduleOpJob = viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val displayName = queryDisplayName(uri)
+            val cacheDir = File(app.cacheDir, "module_install").apply { mkdirs() }
+            val tempZip = File(cacheDir, "mod_${System.currentTimeMillis()}.zip")
+            var stagedRemotePath: String? = null
+            _state.update {
+                it.copy(
+                    modules = it.modules.copy(
+                        op = ModuleOpSession(
+                            visible = true,
+                            title = "安装模块",
+                            subtitle = "正在读取 $displayName…",
+                            lines = listOf("* 正在准备安装包：$displayName"),
+                            running = true,
+                        ),
+                    ),
+                )
+            }
+            try {
+                val inputStream = app.contentResolver.openInputStream(uri)
+                    ?: error("无法读取所选文件，请重新选择")
+                inputStream.use { input ->
+                    val head = ByteArray(4)
+                    var headRead = 0
+                    while (headRead < 4) {
+                        val n = input.read(head, headRead, 4 - headRead)
+                        if (n <= 0) break
+                        headRead += n
+                    }
+                    if (headRead < 4 || !KsuModuleManager.hasZipMagic(head)) {
+                        error("所选文件不是有效的 ZIP 模块压缩包")
+                    }
+                    FileOutputStream(tempZip).use { out ->
+                        out.write(head, 0, headRead)
+                        input.copyTo(out, 64 * 1024)
+                        out.flush()
+                    }
+                }
+                val ksud = _state.value.modules.ksudPath ?: resolveKsudPath()
+                    ?: error("未找到可执行的 ksud（/data/adb/ksud）")
+                val (installPath, copiedToTmp) = stageFileForRoot(tempZip, "/data/local/tmp/dw_mod_install.zip")
+                if (copiedToTmp) stagedRemotePath = installPath
+
+                _state.update {
+                    it.copy(
+                        modules = it.modules.copy(
+                            op = it.modules.op.copy(subtitle = "正在安装 $displayName…"),
+                        ),
+                    )
+                }
+                appendLog("▶ [模块] ksud module install $displayName", LogLevel.COMMAND)
+                appendModuleOpLine("* 执行：ksud module install $displayName")
+                val proc = openSuStreamProcess(KsuModuleManager.installCmd(ksud, installPath))
+                val exit = KsuModuleManager.streamProcess(proc) { line ->
+                    appendModuleOpLine(line)
+                    if (line.isNotBlank()) appendLog("[模块] $line", classify(line))
+                }
+                if (exit == 0) {
+                    appendLog("✓ [模块] $displayName 安装完成", LogLevel.SUCCESS)
+                    appendModuleOpLine("✓ 安装完成，软重启后模块生效")
+                    _state.update {
+                        it.copy(
+                            modules = it.modules.copy(
+                                needsReload = true,
+                                op = it.modules.op.copy(
+                                    running = false,
+                                    success = true,
+                                    subtitle = "安装完成 · 软重启后生效",
+                                    offerSoftReboot = true,
+                                ),
+                            ),
+                            toast = "模块安装完成，请软重启使其生效",
+                        )
+                    }
+                } else {
+                    appendLog("✗ [模块] $displayName 安装失败 (exit $exit)", LogLevel.ERROR)
+                    appendModuleOpLine("! 安装失败 (exit $exit)")
+                    _state.update {
+                        it.copy(
+                            modules = it.modules.copy(
+                                op = it.modules.op.copy(
+                                    running = false,
+                                    success = false,
+                                    subtitle = "安装失败 (exit $exit)",
+                                    offerSoftReboot = false,
+                                ),
+                            ),
+                            toast = "模块安装失败 (exit $exit)",
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                val msg = t.message ?: t.javaClass.simpleName
+                appendLog("✗ [模块] 安装异常：$msg", LogLevel.ERROR)
+                appendModuleOpLine("! 错误：$msg")
+                _state.update {
+                    it.copy(
+                        modules = it.modules.copy(
+                            op = it.modules.op.copy(
+                                running = false,
+                                success = false,
+                                subtitle = "安装失败",
+                                offerSoftReboot = false,
+                            ),
+                        ),
+                        toast = "安装失败：$msg",
+                    )
+                }
+            } finally {
+                runCatching { tempZip.delete() }
+                stagedRemotePath?.let { remote ->
+                    runCatching { execSu("rm -f ${shellQuote(remote)}", 5_000L) }
+                }
+                refreshModules()
+            }
+        }
+    }
+
+    /** 执行模块的 action.sh 脚本并实时流式展示输出 */
+    fun runModuleAction(module: KsuModule) {
+        if (!_state.value.root.available) {
+            _state.update { it.copy(toast = "请先获取 Root 权限") }
+            return
+        }
+        if (_state.value.modules.op.running) {
+            _state.update { it.copy(toast = "已有模块操作正在进行，请稍候") }
+            return
+        }
+        moduleOpJob?.cancel()
+        moduleOpJob = viewModelScope.launch(Dispatchers.IO) {
+            _state.update {
+                it.copy(
+                    modules = it.modules.copy(
+                        op = ModuleOpSession(
+                            visible = true,
+                            title = "运行模块脚本",
+                            subtitle = "${module.name} · 执行中…",
+                            moduleId = module.id,
+                            lines = listOf("* 执行：ksud module action ${module.id}"),
+                            running = true,
+                        ),
+                    ),
+                )
+            }
+            try {
+                val ksud = _state.value.modules.ksudPath ?: resolveKsudPath()
+                    ?: error("未找到可执行的 ksud")
+                appendLog("▶ [模块] ksud module action ${module.id}", LogLevel.COMMAND)
+                val proc = openSuStreamProcess(KsuModuleManager.actionCmd(ksud, module.id))
+                val exit = KsuModuleManager.streamProcess(proc) { line ->
+                    appendModuleOpLine(line)
+                    if (line.isNotBlank()) appendLog("[模块:${module.id}] $line", classify(line))
+                }
+                val ok = exit == 0
+                appendLog(
+                    if (ok) "✓ [模块] ${module.name} 脚本执行完成" else "✗ [模块] ${module.name} 脚本退出 (exit $exit)",
+                    if (ok) LogLevel.SUCCESS else LogLevel.WARN,
+                )
+                appendModuleOpLine(if (ok) "✓ 脚本执行完成 (exit 0)" else "! 脚本退出 (exit $exit)")
+                _state.update {
+                    it.copy(
+                        modules = it.modules.copy(
+                            op = it.modules.op.copy(
+                                running = false,
+                                success = ok,
+                                subtitle = if (ok) "执行完成" else "退出码 $exit",
+                            ),
+                        ),
+                        toast = if (ok) "「${module.name}」脚本执行完成" else "脚本退出 (exit $exit)",
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                val msg = t.message ?: t.javaClass.simpleName
+                appendModuleOpLine("! 执行异常：$msg")
+                _state.update {
+                    it.copy(
+                        modules = it.modules.copy(
+                            op = it.modules.op.copy(running = false, success = false, subtitle = "执行异常"),
+                        ),
+                        toast = "脚本执行失败：$msg",
+                    )
+                }
+            } finally {
+                refreshModules()
+            }
+        }
+    }
+
+    fun dismissModuleOp() {
+        if (_state.value.modules.op.running) return
+        _state.update { it.copy(modules = it.modules.copy(op = ModuleOpSession())) }
+    }
+
+    /** 调用 `ksud soft-reboot` 软重启用户空间，使模块变更生效同时保留临时 Root */
+    fun softRebootForModules() {
+        if (!_state.value.root.available) {
+            _state.update { it.copy(toast = "需要 Root 权限才能执行软重启") }
+            return
+        }
+        if (!softRebootRunning.compareAndSet(false, true)) return
+        _state.update { it.copy(modules = it.modules.copy(softRebooting = true)) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val ksud = _state.value.modules.ksudPath ?: resolveKsudPath()
+                if (ksud == null) {
+                    _state.update { it.copy(toast = "未找到 ksud，无法软重启") }
+                    return@launch
+                }
+                appendLog("[模块] ↻ 正在执行 ksud soft-reboot…", LogLevel.INFO)
+                val cmd = "setsid ${KsuModuleManager.shellQuote(ksud)} soft-reboot </dev/null >/dev/null 2>&1 &"
+                val res = execSu(cmd, 8_000L)
+                if (res.exitCode == 0 && !res.timedOut) {
+                    _state.update { it.copy(toast = "已发起软重启，系统界面即将重新加载") }
+                    delay(12_000L)
+                } else {
+                    val detail = res.stderr.trim().ifEmpty { "exit ${res.exitCode}" }
+                    appendLog("[模块] ✗ 软重启启动失败：$detail", LogLevel.ERROR)
+                    _state.update { it.copy(toast = "软重启失败：${detail.take(80)}") }
+                }
+            } finally {
+                softRebootRunning.set(false)
+                _state.update { it.copy(modules = it.modules.copy(softRebooting = false)) }
+            }
+        }
+    }
+
+    // ───────────────────────── 应用更新 ─────────────────────────
+
+    /** 保存更新软件加速下载地址（空串表示恢复默认直连） */
+    fun setUpdateProxy(raw: String, announce: Boolean = true) {
+        val norm = AppUpdater.normalizeProxyPrefix(raw)
+        val stored = if (norm.isEmpty()) "" else norm.trimEnd('/')
+        prefs.edit().putString(KEY_UPDATE_PROXY, stored).apply()
+        val msg = if (stored.isEmpty()) "已切换为默认直连" else "已保存加速地址：$stored"
+        _state.update {
+            it.copy(
+                update = it.update.copy(proxyUrl = stored),
+                toast = if (announce) msg else it.toast,
+            )
+        }
+    }
+
+    /**
+     * 检查 GitHub Releases 最新版本。
+     * @param autoDownloadIfNewer true 时若发现新版本则立即下载并安装（对应「立即更新」一键操作）
+     * @param proxyOverride 若用户在输入框填写了尚未手动点保存的新地址，先静默保存并生效
+     */
+    fun checkAppUpdate(autoDownloadIfNewer: Boolean = false, proxyOverride: String? = null) {
+        val phase = _state.value.update.phase
+        if (phase == UpdatePhase.DOWNLOADING || phase == UpdatePhase.INSTALLING_ROOT) return
+        if (proxyOverride != null) {
+            val normOverride = AppUpdater.normalizeProxyPrefix(proxyOverride)
+            val normCur = AppUpdater.normalizeProxyPrefix(_state.value.update.proxyUrl)
+            if (normOverride != normCur) setUpdateProxy(proxyOverride, announce = false)
+        }
+        updateJob?.cancel()
+        val proxy = _state.value.update.proxyUrl
+        val isDirect = AppUpdater.normalizeProxyPrefix(proxy).isEmpty()
+        _state.update {
+            it.copy(
+                update = it.update.copy(
+                    phase = UpdatePhase.CHECKING,
+                    error = null,
+                    lastErrorWasDirect = false,
+                    lastErrorWasDownload = false,
+                ),
+            )
+        }
+        updateJob = viewModelScope.launch(Dispatchers.IO) {
+            appendLog("[更新] 正在检查最新版本（${if (isDirect) "直连" else "加速：$proxy"}）…", LogLevel.INFO)
+            val result = AppUpdater.checkLatestRelease(proxy)
+            result.onSuccess { release ->
+                val cmp = AppUpdater.compareVersions(release.versionName, BuildConfig.VERSION_NAME)
+                val nextPhase = if (cmp > 0) UpdatePhase.AVAILABLE else UpdatePhase.UP_TO_DATE
+                val msg = if (cmp > 0) {
+                    "发现新版本 ${release.tagName}（当前 v${BuildConfig.VERSION_NAME}）"
+                } else {
+                    "当前已是最新版本 (${release.tagName})"
+                }
+                appendLog("[更新] ✓ $msg", LogLevel.SUCCESS)
+                _state.update {
+                    it.copy(
+                        update = it.update.copy(
+                            phase = nextPhase,
+                            release = release,
+                            lastCheckedAt = System.currentTimeMillis(),
+                            error = null,
+                            lastErrorWasDirect = false,
+                            lastErrorWasDownload = false,
+                        ),
+                        toast = msg,
+                    )
+                }
+                if (autoDownloadIfNewer && cmp > 0) {
+                    downloadAndInstallUpdate()
+                }
+            }.onFailure { err ->
+                val msg = err.message ?: "检查更新失败"
+                appendLog("[更新] ✗ $msg", LogLevel.ERROR)
+                _state.update {
+                    it.copy(
+                        update = it.update.copy(
+                            phase = UpdatePhase.ERROR,
+                            error = msg,
+                            lastErrorWasDirect = isDirect,
+                            lastErrorWasDownload = false,
+                        ),
+                        toast = msg.take(80),
+                    )
+                }
+            }
+        }
+    }
+
+    /** 直连失败时一键切换到优先加速地址 https://gh-proxy.com 并重试 */
+    fun retryUpdateWithPreferredProxy() {
+        val preferred = AppUpdater.PREFERRED_PROXY
+        val retryDownload = _state.value.update.lastErrorWasDownload && _state.value.update.release != null
+        prefs.edit().putString(KEY_UPDATE_PROXY, preferred).apply()
+        _state.update {
+            it.copy(
+                update = it.update.copy(
+                    proxyUrl = preferred,
+                    error = null,
+                    lastErrorWasDirect = false,
+                    lastErrorWasDownload = false,
+                ),
+                toast = "已切换为 $preferred 加速并重试",
+            )
+        }
+        if (retryDownload) downloadAndInstallUpdate() else checkAppUpdate()
+    }
+
+    /** 下载最新版 APK 并自动安装（有 Root 走 Root 安装，无 Root 走系统默认安装） */
+    fun downloadAndInstallUpdate(proxyOverride: String? = null) {
+        val cur = _state.value.update
+        if (cur.phase == UpdatePhase.DOWNLOADING || cur.phase == UpdatePhase.INSTALLING_ROOT) return
+        if (proxyOverride != null) {
+            val normOverride = AppUpdater.normalizeProxyPrefix(proxyOverride)
+            val normCur = AppUpdater.normalizeProxyPrefix(cur.proxyUrl)
+            if (normOverride != normCur) setUpdateProxy(proxyOverride, announce = false)
+        }
+        val release = _state.value.update.release
+        if (release == null) {
+            checkAppUpdate(autoDownloadIfNewer = true)
+            return
+        }
+        updateJob?.cancel()
+        val proxy = _state.value.update.proxyUrl
+        val isDirect = AppUpdater.normalizeProxyPrefix(proxy).isEmpty()
+        val downloadUrl = AppUpdater.buildAcceleratedUrl(release.downloadUrl, proxy)
+        _state.update {
+            it.copy(
+                update = it.update.copy(
+                    phase = UpdatePhase.DOWNLOADING,
+                    downloadedBytes = 0L,
+                    totalBytes = release.assetSize,
+                    activeDownloadUrl = downloadUrl,
+                    error = null,
+                    lastErrorWasDirect = false,
+                    lastErrorWasDownload = false,
+                ),
+            )
+        }
+        updateJob = viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val dest = AppUpdater.apkDestination(app, release.versionName)
+            appendLog("[更新] ▶ 开始下载 ${release.tagName}：$downloadUrl", LogLevel.INFO)
+            val dl = AppUpdater.downloadApk(downloadUrl, dest) { bytes, total ->
+                _state.update { st ->
+                    st.copy(
+                        update = st.update.copy(
+                            downloadedBytes = bytes,
+                            totalBytes = if (total > 0L) total else st.update.totalBytes,
+                        ),
+                    )
+                }
+            }
+            dl.onFailure { err ->
+                val msg = err.message ?: "下载失败"
+                appendLog("[更新] ✗ $msg", LogLevel.ERROR)
+                _state.update {
+                    it.copy(
+                        update = it.update.copy(
+                            phase = UpdatePhase.ERROR,
+                            error = msg,
+                            lastErrorWasDirect = isDirect,
+                            lastErrorWasDownload = true,
+                        ),
+                        toast = msg.take(80),
+                    )
+                }
+                return@launch
+            }
+            val apkFile = dl.getOrThrow()
+            val verifyErr = AppUpdater.verifyApkForSelf(app, apkFile)
+            if (verifyErr != null) {
+                runCatching { apkFile.delete() }
+                appendLog("[更新] ✗ 安装包校验失败：$verifyErr", LogLevel.ERROR)
+                _state.update {
+                    it.copy(
+                        update = it.update.copy(
+                            phase = UpdatePhase.ERROR,
+                            error = verifyErr,
+                            lastErrorWasDirect = isDirect,
+                            lastErrorWasDownload = true,
+                        ),
+                        toast = verifyErr,
+                    )
+                }
+                return@launch
+            }
+            appendLog("[更新] ✓ 下载并校验完成：${apkFile.name} (${apkFile.length()} bytes)", LogLevel.SUCCESS)
+            _state.update {
+                it.copy(
+                    update = it.update.copy(
+                        phase = UpdatePhase.READY_TO_INSTALL,
+                        downloadedApkPath = apkFile.absolutePath,
+                        downloadedVersion = release.versionName,
+                        error = null,
+                    ),
+                )
+            }
+            installDownloadedApkInternal(apkFile)
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        if (_state.value.update.phase != UpdatePhase.DOWNLOADING) return
+        updateJob?.cancel()
+        val rel = _state.value.update.release
+        val fallbackPhase = when {
+            rel == null -> UpdatePhase.IDLE
+            AppUpdater.compareVersions(rel.versionName, BuildConfig.VERSION_NAME) > 0 -> UpdatePhase.AVAILABLE
+            else -> UpdatePhase.UP_TO_DATE
+        }
+        appendLog("[更新] ■ 已取消下载", LogLevel.WARN)
+        _state.update {
+            it.copy(
+                update = it.update.copy(phase = fallbackPhase, activeDownloadUrl = null),
+                toast = "已取消下载",
+            )
+        }
+    }
+
+    /** 安装已下载到本地缓存的更新 APK（按当前 Root 状态自动选择安装方式） */
+    fun installDownloadedUpdate() {
+        val path = _state.value.update.downloadedApkPath ?: return
+        val file = File(path)
+        val app = getApplication<Application>()
+        val verifyErr = AppUpdater.verifyApkForSelf(app, file)
+        if (verifyErr != null) {
+            _state.update {
+                it.copy(
+                    update = it.update.copy(phase = UpdatePhase.ERROR, error = verifyErr, downloadedApkPath = null),
+                    toast = verifyErr,
+                )
+            }
+            return
+        }
+        updateJob?.cancel()
+        updateJob = viewModelScope.launch(Dispatchers.IO) {
+            installDownloadedApkInternal(file)
+        }
+    }
+
+    fun consumePendingSystemInstall() {
+        _state.update { it.copy(pendingSystemInstallApk = null) }
+    }
+
+    private suspend fun installDownloadedApkInternal(apkFile: File) {
+        val app = getApplication<Application>()
+        val hasRoot = _state.value.root.available ||
+            (localSu.ready() && (withTimeoutOrNull(8_000L) { runFreshRootCheck(announce = false) }?.available == true))
+        if (!hasRoot) {
+            appendLog("[更新] 未检测到 Root，改用系统默认安装器安装 ${apkFile.name}", LogLevel.INFO)
+            _state.update {
+                it.copy(
+                    update = it.update.copy(phase = UpdatePhase.READY_TO_INSTALL),
+                    pendingSystemInstallApk = apkFile.absolutePath,
+                    toast = "正在拉起系统安装器…",
+                )
+            }
+            return
+        }
+        // ── 有 Root：直接走 Root 静默覆盖安装，成功后自动重启新版本 App ──
+        _state.update {
+            it.copy(
+                update = it.update.copy(phase = UpdatePhase.INSTALLING_ROOT, error = null),
+                toast = "检测到 Root，正在直接安装更新…",
+            )
+        }
+        appendLog("[更新] 检测到 Root，正在通过 pm install 静默安装 ${apkFile.name}…", LogLevel.INFO)
+        val remoteApk = "/data/local/tmp/dw_update.apk"
+        val remoteOut = "/data/local/tmp/dw_update.out"
+        val remoteDone = "/data/local/tmp/dw_update.done"
+        try {
+            val (stagedPath, copiedViaStream) = stageFileForRoot(apkFile, remoteApk)
+            if (!copiedViaStream) {
+                val cpRes = execSu("cp ${shellQuote(stagedPath)} '$remoteApk' && chmod 644 '$remoteApk'", 20_000L)
+                if (cpRes.exitCode != 0 || cpRes.timedOut) {
+                    error("复制安装包到临时目录失败：${cpRes.stderr.trim().ifEmpty { "exit ${cpRes.exitCode}" }}")
+                }
+            }
+            execSu("rm -f '$remoteOut' '$remoteDone'", 5_000L)
+            val size = apkFile.length()
+            val pkg = app.packageName
+            val installScript = """
+                out=${'$'}(pm install -r -S $size < '$remoteApk' 2>&1)
+                rc=${'$'}?
+                if [ "${'$'}rc" -ne 0 ] || ! printf '%s' "${'$'}out" | grep -q 'Success'; then
+                  out2=${'$'}(pm install -r '$remoteApk' 2>&1)
+                  rc2=${'$'}?
+                  if [ "${'$'}rc2" -eq 0 ] && printf '%s' "${'$'}out2" | grep -q 'Success'; then
+                    out="${'$'}out2"
+                    rc="${'$'}rc2"
+                  elif [ -n "${'$'}out2" ]; then
+                    out="${'$'}out / ${'$'}out2"
+                    rc="${'$'}rc2"
+                  fi
+                fi
+                rm -f '$remoteApk'
+                printf '%s\n' "${'$'}out" > '$remoteOut'
+                echo "${'$'}rc" > '$remoteDone'
+                if [ "${'$'}rc" -eq 0 ] && printf '%s' "${'$'}out" | grep -q 'Success'; then
+                  sleep 1.2
+                  am start -n $pkg/.MainActivity >/dev/null 2>&1
+                  rm -f '$remoteOut' '$remoteDone'
+                fi
+            """.trimIndent()
+            val launchCmd = "setsid sh -c ${shellQuote(installScript)} </dev/null >/dev/null 2>&1 &"
+            val launched = execSu(launchCmd, 8_000L)
+            if (launched.exitCode != 0 || launched.timedOut) {
+                error("启动 Root 安装进程失败：${launched.stderr.trim().ifEmpty { "exit ${launched.exitCode}" }}")
+            }
+            // 等待安装结果；若成功，系统会杀掉当前旧进程并由上面 setsid 脚本重新拉起新版 App
+            val deadline = System.currentTimeMillis() + 90_000L
+            while (System.currentTimeMillis() < deadline) {
+                delay(500)
+                val poll = execSu("if [ -f '$remoteDone' ]; then echo DONE; cat '$remoteDone'; echo '---OUT---'; cat '$remoteOut' 2>/dev/null; fi", 6_000L)
+                if (poll.stdout.startsWith("DONE")) {
+                    val body = poll.stdout.removePrefix("DONE").trim()
+                    val rcStr = body.substringBefore("---OUT---").trim()
+                    val outStr = body.substringAfter("---OUT---", "").trim()
+                    val rc = rcStr.toIntOrNull() ?: -1
+                    execSu("rm -f '$remoteOut' '$remoteDone' '$remoteApk'", 5_000L)
+                    if (rc == 0 && outStr.contains("Success")) {
+                        appendLog("[更新] ✓ Root 安装成功", LogLevel.SUCCESS)
+                        _state.update {
+                            it.copy(
+                                update = it.update.copy(phase = UpdatePhase.UP_TO_DATE),
+                                toast = "更新安装成功",
+                            )
+                        }
+                        return
+                    } else {
+                        val reason = outStr.ifBlank { "pm install exit $rc" }
+                        appendLog("[更新] ✗ Root 安装失败：$reason，尝试回退系统默认安装器", LogLevel.WARN)
+                        _state.update {
+                            it.copy(
+                                update = it.update.copy(phase = UpdatePhase.READY_TO_INSTALL, error = "Root 安装失败：$reason"),
+                                pendingSystemInstallApk = apkFile.absolutePath,
+                                toast = "Root 安装未成功，已改用系统安装器",
+                            )
+                        }
+                        return
+                    }
+                }
+            }
+            error("Root 安装等待超时，可尝试改用系统默认安装")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            val msg = t.message ?: t.javaClass.simpleName
+            appendLog("[更新] ✗ Root 安装异常：$msg，改用系统默认安装器", LogLevel.WARN)
+            runCatching { execSu("rm -f '$remoteApk' '$remoteOut' '$remoteDone'", 5_000L) }
+            _state.update {
+                it.copy(
+                    update = it.update.copy(phase = UpdatePhase.READY_TO_INSTALL, error = msg),
+                    pendingSystemInstallApk = apkFile.absolutePath,
+                    toast = "Root 安装异常，已切换系统默认安装器",
+                )
+            }
+        }
     }
 
     // ───────────────────────── 设置 ─────────────────────────

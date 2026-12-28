@@ -2,6 +2,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- 检查更新、下载最新 APK 所需网络权限 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- 无 Root 时调用系统安装器安装更新 APK -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
     <!-- Root 管理需要读取设备上完整的三方/系统应用清单（Android 11+ 默认会按包可见性过滤） -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
@@ -35,6 +41,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- KernelSU 模块 WebUI 页面 -->
+        <activity
+            android:name=".ui.ModuleWebUiActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode|density|fontScale"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
 
         <!-- Shizuku / Shevery 服务桥接 -->
         <provider

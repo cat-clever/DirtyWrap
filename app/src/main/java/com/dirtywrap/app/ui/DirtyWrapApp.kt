@@ -3,6 +3,10 @@ package com.dirtywrap.app.ui
 import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -21,6 +25,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,15 +35,16 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -91,8 +97,9 @@ import com.dirtywrap.app.ui.components.PillButton
 import com.dirtywrap.app.ui.screens.ConsoleScreen
 import com.dirtywrap.app.ui.screens.DashboardScreen
 import com.dirtywrap.app.ui.screens.DeviceScreen
-import com.dirtywrap.app.ui.screens.MoreScreen
+import com.dirtywrap.app.ui.screens.ModulesScreen
 import com.dirtywrap.app.ui.screens.RootManagerScreen
+import com.dirtywrap.app.ui.screens.SettingsScreen
 import com.dirtywrap.app.ui.theme.LocalStatusColors
 import com.dirtywrap.app.vm.MainViewModel
 import kotlinx.coroutines.Dispatchers
@@ -105,8 +112,9 @@ private enum class DwTab(val label: String, val icon: ImageVector) {
     HOME("首页", Icons.Rounded.Home),
     DEVICE("设备", Icons.Rounded.Smartphone),
     MANAGE("管理", Icons.Rounded.Security),
+    MODULES("模块", Icons.Rounded.Extension),
     CONSOLE("控制台", Icons.Rounded.Terminal),
-    MORE("更多", Icons.Rounded.Tune),
+    SETTINGS("设置", Icons.Rounded.Settings),
 }
 
 private fun formatByteSize(bytes: Long): String = when {
@@ -120,11 +128,14 @@ private fun FloatingNavBar(current: DwTab, onSelect: (DwTab) -> Unit) {
     Row(
         modifier = Modifier
             .navigationBarsPadding()
+            .padding(horizontal = 12.dp)
             .padding(bottom = 14.dp)
+            .widthIn(max = 460.dp)
+            .fillMaxWidth()
             .clip(CircleShape)
             .background(MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.97f))
             .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.8f), CircleShape)
-            .padding(6.dp),
+            .padding(5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(2.dp),
     ) {
@@ -132,22 +143,27 @@ private fun FloatingNavBar(current: DwTab, onSelect: (DwTab) -> Unit) {
             val selected = tab == current
             Column(
                 modifier = Modifier
+                    .weight(1f)
                     .clip(CircleShape)
                     .background(if (selected) MaterialTheme.colorScheme.primary else Color.Transparent)
                     .clickable { onSelect(tab) }
-                    .padding(horizontal = 13.dp, vertical = 9.dp),
+                    .padding(vertical = 8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Icon(
                     tab.icon,
                     contentDescription = tab.label,
                     tint = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(21.dp),
+                    modifier = Modifier.size(20.dp),
                 )
                 Spacer(Modifier.height(2.dp))
                 Text(
                     tab.label,
                     style = MaterialTheme.typography.labelSmall,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Clip,
                     color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                 )
@@ -768,14 +784,94 @@ private fun SheetBullet(title: String, body: String) {
 fun DirtyWrapApp(vm: MainViewModel) {
     val state by vm.state.collectAsStateWithLifecycle()
     var tab by rememberSaveable {
-        mutableStateOf(DwTab.entries.firstOrNull { it.name == vm.initialTabName() } ?: DwTab.HOME)
+        val saved = vm.initialTabName()
+        val restored = when (saved) {
+            "MORE" -> DwTab.SETTINGS
+            else -> DwTab.entries.firstOrNull { it.name == saved } ?: DwTab.HOME
+        }
+        mutableStateOf(restored)
     }
     var showConfirm by remember { mutableStateOf(false) }
+    var awaitingInstallPermApk by remember { mutableStateOf<String?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+
+    val pickModuleZipLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            vm.installModuleFromUri(uri)
+        }
+    }
+
+    fun startSystemApkInstaller(apkPath: String) {
+        val file = File(apkPath)
+        if (!file.isFile) {
+            scope.launch { snackbarHostState.showSnackbar("安装包不存在，请重新下载", duration = SnackbarDuration.Short) }
+            return
+        }
+        val uri = runCatching {
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        }.getOrNull()
+        if (uri == null) {
+            scope.launch { snackbarHostState.showSnackbar("无法生成安装包 URI", duration = SnackbarDuration.Short) }
+            return
+        }
+        val installIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching { context.startActivity(installIntent) }
+            .onFailure {
+                scope.launch { snackbarHostState.showSnackbar("无法拉起系统安装器：${it.message ?: "未知错误"}", duration = SnackbarDuration.Short) }
+            }
+    }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) {
+        val pending = awaitingInstallPermApk
+        awaitingInstallPermApk = null
+        if (pending != null) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()) {
+                startSystemApkInstaller(pending)
+            } else {
+                scope.launch { snackbarHostState.showSnackbar("未授予安装未知应用权限，请在设置中允许后再点安装", duration = SnackbarDuration.Short) }
+            }
+        }
+    }
+
+    fun requestSystemInstall(apkPath: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+            awaitingInstallPermApk = apkPath
+            scope.launch {
+                snackbarHostState.showSnackbar("请先允许「安装未知应用」，返回后自动继续安装", duration = SnackbarDuration.Short)
+            }
+            val permIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}"),
+            )
+            runCatching { unknownSourcesLauncher.launch(permIntent) }
+                .onFailure {
+                    awaitingInstallPermApk = null
+                    startSystemApkInstaller(apkPath)
+                }
+        } else {
+            startSystemApkInstaller(apkPath)
+        }
+    }
+
+    LaunchedEffect(state.pendingSystemInstallApk) {
+        val path = state.pendingSystemInstallApk
+        if (path != null) {
+            vm.consumePendingSystemInstall()
+            requestSystemInstall(path)
+        }
+    }
 
     LaunchedEffect(state.toast) {
         val msg = state.toast
@@ -876,7 +972,7 @@ fun DirtyWrapApp(vm: MainViewModel) {
                     state = state,
                     onOpenConsole = { tab = DwTab.CONSOLE },
                     onOpenDevice = { tab = DwTab.DEVICE },
-                    onInputAction = { tab = DwTab.MORE },
+                    onInputAction = { tab = DwTab.SETTINGS },
                     onConnectShell = { vm.requestShellPermission() },
                     onRequestFull = { triggerAction(ExploitAction.FULL) },
                     onCheckRoot = { vm.checkRoot() },
@@ -900,6 +996,37 @@ fun DirtyWrapApp(vm: MainViewModel) {
                     onToggleExcludeSystem = { vm.setRootExcludeSystem(it) },
                     onGoHome = { tab = DwTab.HOME },
                 )
+                DwTab.MODULES -> ModulesScreen(
+                    state = state,
+                    onRefresh = { vm.refreshModules() },
+                    onCheckRoot = { vm.checkRoot() },
+                    onGoHome = { tab = DwTab.HOME },
+                    onPickInstallZip = {
+                        pickModuleZipLauncher.launch(
+                            arrayOf(
+                                "application/zip",
+                                "application/x-zip-compressed",
+                                "application/octet-stream",
+                                "*/*",
+                            ),
+                        )
+                    },
+                    onToggleEnabled = { mod, enabled -> vm.setModuleEnabled(mod, enabled) },
+                    onUninstall = { vm.uninstallModule(it) },
+                    onUndoUninstall = { vm.undoUninstallModule(it) },
+                    onRunAction = { vm.runModuleAction(it) },
+                    onOpenWebUi = { mod ->
+                        runCatching {
+                            context.startActivity(
+                                ModuleWebUiActivity.createIntent(context, mod.id, mod.name, mod.version),
+                            )
+                        }.onFailure {
+                            scope.launch { snackbarHostState.showSnackbar("无法打开模块 WebUI", duration = SnackbarDuration.Short) }
+                        }
+                    },
+                    onDismissOp = { vm.dismissModuleOp() },
+                    onSoftReboot = { vm.softRebootForModules() },
+                )
                 DwTab.CONSOLE -> ConsoleScreen(
                     state = state,
                     onSend = { vm.sendInput(it) },
@@ -911,11 +1038,17 @@ fun DirtyWrapApp(vm: MainViewModel) {
                     onConnect = { vm.requestShellPermission() },
                     onCheckRoot = { vm.checkRoot() },
                 )
-                DwTab.MORE -> MoreScreen(
+                DwTab.SETTINGS -> SettingsScreen(
                     state = state,
                     onTheme = { vm.setTheme(it) },
                     onDynamic = { vm.setDynamicColor(it) },
                     onKeepScreen = { vm.setKeepScreenOn(it) },
+                    onCheckUpdate = { proxyDraft -> vm.checkAppUpdate(autoDownloadIfNewer = false, proxyOverride = proxyDraft) },
+                    onDownloadAndInstall = { proxyDraft -> vm.downloadAndInstallUpdate(proxyOverride = proxyDraft) },
+                    onInstallDownloaded = { vm.installDownloadedUpdate() },
+                    onCancelDownload = { vm.cancelUpdateDownload() },
+                    onSaveProxy = { vm.setUpdateProxy(it) },
+                    onRetryWithPreferredProxy = { vm.retryUpdateWithPreferredProxy() },
                     onRunAction = { triggerAction(it) },
                     onOpenUrl = { openUrl(it) },
                     onOpenApp = { launchApp(it) },
@@ -979,7 +1112,7 @@ private fun DwSnackbar(data: SnackbarData) {
     val status = LocalStatusColors.current
     val colors = MaterialTheme.colorScheme
     val errorWords = listOf("失败", "异常", "错误", "无法", "不可用", "不支持", "拒绝", "断开", "超时", "不足", "未就绪", "未通过", "未完成")
-    val okWords = listOf("成功", "已复制", "已重启", "已连接", "已获取", "完成", "就绪", "已校验", "已部署", "已删除", "已恢复", "已保存", "已释放", "已开启", "已关闭", "已隐藏", "已清理", "已注册", "已允许", "已撤销")
+    val okWords = listOf("成功", "已复制", "已重启", "已连接", "已获取", "完成", "就绪", "已校验", "已部署", "已删除", "已恢复", "已保存", "已释放", "已开启", "已关闭", "已隐藏", "已清理", "已注册", "已允许", "已撤销", "已启用", "已禁用", "已标记", "已切换", "已是最新", "发现新版本", "已发起")
     val warnWords = listOf("请", "需要", "先", "稍候", "建议", "注意", "只能", "取消", "未")
     val (label, accent, icon) = when {
         message.contains("正在") && !message.contains("成功") && !message.contains("失败") ->

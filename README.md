@@ -24,8 +24,9 @@
 | **首页 Dashboard** | 渐变极光背景 + 状态 Hero 卡（一个主按钮走完整个流程：连接运行通道 → 一键提权 → 自动确认 Root → 打开 Root shell）、**Root 状态卡**、提权 4 步进度（建立临时通道 → 写入提权组件 → 触发内核提权 → 完成 Root 提权；标准方案不适用时会自动切换备用方案，对应步骤显示「已跳过」）、设备体检 / 恢复系统状态快捷入口、实时日志流 |
 | **设备 Device** | 一键体检：内核版本与 DirtyWrap 影响范围判定、KMI 匹配（含启发式推断标注）、**Root 状态实测**、SELinux 状态、`tls`(kTLS) 模块、页大小、关键路径存在性、uid/context；支持刷新 |
 | **管理 Manage** | **Root 管理**：临时 Root 生效后，通过 KernelSU / SukiSU-Nova 动态管理器接口为本应用激活管理能力；按应用管理 **Root 授权**与 **隐藏 Root 痕迹**，支持搜索 / 筛选、全局隐藏增强开关、**排除系统应用**（仅列表展示开关，持久化保存）与即时状态显示（详见「Root 管理」一节） |
+| **模块 Modules** | **KernelSU 模块管理**：通过 `/data/adb/ksud` 管理模块，支持模块列表读取、搜索/筛选、启停开关、安装本地 `.zip` 模块包（实时流式刷入输出）、运行 `action.sh` 脚本、内置安全 `WebUI`、卸载/撤销卸载与针对临时 Root 的「软重启生效（`ksud soft-reboot`）」 |
 | **控制台 Console** | 终端风格实时输出（按 `[+]`/`[-]`/`[*]` 着色）、按当前状态给出下一步主按钮（一键提权 / 打开 Root shell / 重新检测 / 连接运行通道）、仅在 Root 命令行可输入时显示快捷命令与输入框、复制 / 分享 / 清空 / 停止会话 |
-| **更多 More** | 主题模式（跟随系统 / 暗色 / 亮色）、Material You 动态取色、保持屏幕常亮、高级选项与全部命令（`setup`/`stage1` 等手动排障入口，日常无需使用）、关于与安全提示。内置二进制 / 日志 / 本地文件调试卡片已移除，相关文件仍随 APK 安装与卸载自动管理 |
+| **设置 Settings** | **应用更新**（检查 GitHub Releases 最新版，支持填写更新软件加速下载地址，默认直连、优先推荐 `https://gh-proxy.com`，下载后有 Root 直接静默安装、无 Root 走系统默认安装）、主题模式（跟随系统 / 暗色 / 亮色）、Material You 动态取色、保持屏幕常亮、高级选项与全部命令、关于（含本应用仓库地址）与安全提示 |
 
 ### 设计取向（参考 Shevery）
 
@@ -57,15 +58,18 @@ direct-temp-root/
 │       │   │   ├── ShellBackend.kt       # ShellBackend / ShizukuBackend / LocalSuBackend（本机 su 直连，失败回退 Shizuku）+ exec 收集器
 │       │   │   ├── RootInspector.kt      # Root 检测（优先 App 进程直连 su）
 │       │   │   ├── KsuNative.kt / RootManagerModels.kt  # KernelSU 动态管理器 JNI 与数据模型
+│       │   │   ├── KsuModuleManager.kt   # KernelSU 模块管理（ksud module list/install/enable/disable/uninstall/action/soft-reboot）
+│       │   │   ├── AppUpdater.kt         # GitHub Releases 更新检测、代理加速与 APK 校验下载
 │       │   │   ├── PayloadStore.kt       # 校验 nativeLibraryDir/libdwroot.so、管理应用专属日志目录、清理运行残留
 │       │   │   ├── DeviceInspector.kt    # 本地 + shell 设备体检
 │       │   │   └── KernelCompat.kt       # 内核版本解析、影响范围、KMI 匹配
-│       │   ├── vm/MainViewModel.kt       # UiState、Shizuku 监听、会话生命周期、日志、设置持久化
+│       │   ├── vm/MainViewModel.kt       # UiState、Shizuku 监听、会话生命周期、模块管理、应用更新、日志与设置持久化
 │       │   └── ui/
-│       │       ├── DirtyWrapApp.kt       # 根布局 / 底部导航 / 确认弹层 / 剪贴板与分享
+│       │       ├── DirtyWrapApp.kt       # 根布局 / 底部导航 / 确认弹层 / 系统安装器与文件选择桥接
+│       │       ├── ModuleWebUiActivity.kt # KernelSU 模块 WebUI 承载页与 window.ksu JS 桥
 │       │       ├── theme/Theme.kt        # 配色、Typography、DirtyWrapTheme
 │       │       ├── components/Common.kt  # AppBackdrop、DwCard、PillButton、MonoText ...
-│       │       └── screens/              # Dashboard / Device / Console / More
+│       │       └── screens/              # Dashboard / Device / RootManager / Modules / Console / Settings
 ├── .github/workflows/android-release.yml # GitHub Actions：编译 release APK；v* 标签自动发布 Release
 ├── build.gradle.kts / settings.gradle.kts / gradle.properties
 ├── LICENSE                               # 本仓库原创 App 代码与文档：GPL-3.0

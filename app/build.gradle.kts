@@ -56,8 +56,8 @@ android {
         applicationId = "com.dirtywrap.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.0.4"
+        versionCode = 6
+        versionName = "1.0.5"
 
         buildConfigField("String", "DWROOT_SHA256", "\"$dwrootExpectedSha256\"")
 
@@ -138,6 +138,9 @@ dependencies {
     // Shizuku API：通过已运行的 Shizuku / Shevery 服务以 uid 2000 (shell) 执行命令
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
