@@ -11,6 +11,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.dirtywrap.app.BuildConfig
 import com.dirtywrap.app.core.AppUpdater
+import com.dirtywrap.app.core.BuiltinZygiskState
 import com.dirtywrap.app.core.ChainProgress
 import com.dirtywrap.app.core.DeployResult
 import com.dirtywrap.app.core.DeviceInfo
@@ -183,6 +184,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val moduleLoading = AtomicBoolean(false)
     private val moduleRefreshPending = AtomicBoolean(false)
     private val softRebootRunning = AtomicBoolean(false)
+    private val zygiskBusy = AtomicBoolean(false)
     private val inputMutex = Mutex()
     private val rootCheckMutex = Mutex()
     private val deploymentMutex = Mutex()
@@ -1962,6 +1964,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
                 val parsed = KsuModuleManager.parseModuleListJson(res.stdout)
+                val zygiskRes = execSu(KsuModuleManager.zygiskInspectScript(ksud), 15_000L)
+                val zygiskState = if (zygiskRes.timedOut) {
+                    _state.value.modules.zygisk.copy(loading = false, loaded = true, error = "读取内置 Zygisk 状态超时")
+                } else {
+                    KsuModuleManager.parseZygiskInspectOutput(zygiskRes.stdout)
+                }
                 parsed.onSuccess { list ->
                     _state.update {
                         it.copy(
@@ -1970,6 +1978,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 loaded = true,
                                 ksudPath = ksud,
                                 modules = list,
+                                zygisk = zygiskState.copy(busy = it.modules.zygisk.busy),
                                 error = null,
                             ),
                         )
@@ -1981,6 +1990,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 loading = false,
                                 loaded = true,
                                 ksudPath = ksud,
+                                zygisk = zygiskState.copy(busy = it.modules.zygisk.busy),
                                 error = err.message ?: "解析模块列表失败",
                             ),
                         )
@@ -2323,6 +2333,202 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun dismissModuleOp() {
         if (_state.value.modules.op.running) return
         _state.update { it.copy(modules = it.modules.copy(op = ModuleOpSession())) }
+    }
+
+    /** 开关 KSU 内置 Zygisk（`ksud zygisk on` / `ksud zygisk off`） */
+    fun setBuiltinZygiskEnabled(enabled: Boolean) {
+        if (!_state.value.root.available) {
+            _state.update { it.copy(toast = "需要 Root 权限才能管理内置 Zygisk") }
+            return
+        }
+        if (!zygiskBusy.compareAndSet(false, true)) return
+        _state.update {
+            it.copy(
+                modules = it.modules.copy(
+                    zygisk = it.modules.zygisk.copy(busy = true, error = null),
+                ),
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val ksud = _state.value.modules.ksudPath ?: resolveKsudPath()
+                if (ksud == null) {
+                    _state.update { it.copy(toast = "未检测到 ksud，无法操作内置 Zygisk") }
+                    return@launch
+                }
+                val cmd = if (enabled) KsuModuleManager.zygiskOnCmd(ksud) else KsuModuleManager.zygiskOffCmd(ksud)
+                appendLog("▶ [Zygisk] ksud zygisk ${if (enabled) "on" else "off"}", LogLevel.COMMAND)
+                val res = execSu(cmd, 35_000L)
+                val combined = listOf(res.stdout.trim(), res.stderr.trim()).filter { it.isNotBlank() }.joinToString("\n")
+                combined.lineSequence().take(12).forEach { line ->
+                    appendLog("[Zygisk] $line", classify(line))
+                }
+                if (res.exitCode == 0 && !res.timedOut) {
+                    val needRebootHint = combined.contains("reboot", ignoreCase = true)
+                    val msg = when {
+                        enabled -> "已开启并启动内置 Zygisk"
+                        needRebootHint -> "已关闭内置 Zygisk（相关进程将在重启/软重启后停止）"
+                        else -> "已关闭内置 Zygisk"
+                    }
+                    appendLog("✓ [Zygisk] $msg", LogLevel.SUCCESS)
+                    _state.update { it.copy(toast = msg) }
+                } else {
+                    val detail = combined.ifBlank { if (res.timedOut) "命令超时" else "exit ${res.exitCode}" }
+                    appendLog("✗ [Zygisk] 操作失败：$detail", LogLevel.ERROR)
+                    _state.update {
+                        it.copy(
+                            modules = it.modules.copy(
+                                zygisk = it.modules.zygisk.copy(error = detail.take(160)),
+                            ),
+                            toast = "内置 Zygisk 操作失败：${detail.take(80)}",
+                        )
+                    }
+                }
+            } finally {
+                zygiskBusy.set(false)
+                _state.update {
+                    it.copy(modules = it.modules.copy(zygisk = it.modules.zygisk.copy(busy = false)))
+                }
+                refreshModules()
+            }
+        }
+    }
+
+    /** 热重载内置 Zygisk（`ksud zygisk rearm`），无需重启即可重新注入并刷新模块 */
+    fun rearmBuiltinZygisk() {
+        if (!_state.value.root.available) {
+            _state.update { it.copy(toast = "需要 Root 权限") }
+            return
+        }
+        if (!zygiskBusy.compareAndSet(false, true)) return
+        _state.update {
+            it.copy(modules = it.modules.copy(zygisk = it.modules.zygisk.copy(busy = true, error = null)))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val ksud = _state.value.modules.ksudPath ?: resolveKsudPath()
+                if (ksud == null) {
+                    _state.update { it.copy(toast = "未检测到 ksud") }
+                    return@launch
+                }
+                appendLog("▶ [Zygisk] ksud zygisk rearm", LogLevel.COMMAND)
+                val res = execSu(KsuModuleManager.zygiskRearmCmd(ksud), 35_000L)
+                val combined = listOf(res.stdout.trim(), res.stderr.trim()).filter { it.isNotBlank() }.joinToString("\n")
+                combined.lineSequence().take(12).forEach { line ->
+                    appendLog("[Zygisk] $line", classify(line))
+                }
+                if (res.exitCode == 0 && !res.timedOut) {
+                    appendLog("✓ [Zygisk] 内置 Zygisk 已重载", LogLevel.SUCCESS)
+                    _state.update { it.copy(toast = "内置 Zygisk 重载完成") }
+                } else {
+                    val detail = combined.ifBlank { if (res.timedOut) "命令超时" else "exit ${res.exitCode}" }
+                    appendLog("✗ [Zygisk] 重载失败：$detail", LogLevel.ERROR)
+                    _state.update {
+                        it.copy(
+                            modules = it.modules.copy(zygisk = it.modules.zygisk.copy(error = detail.take(160))),
+                            toast = "重载失败：${detail.take(80)}",
+                        )
+                    }
+                }
+            } finally {
+                zygiskBusy.set(false)
+                _state.update {
+                    it.copy(modules = it.modules.copy(zygisk = it.modules.zygisk.copy(busy = false)))
+                }
+                refreshModules()
+            }
+        }
+    }
+
+    /** 在内置 Zygisk（`builtin`）与已安装的第三方 Zygisk 提供者模块之间热切换 */
+    fun switchZygiskProvider(target: String, displayName: String) {
+        if (!_state.value.root.available) {
+            _state.update { it.copy(toast = "需要 Root 权限") }
+            return
+        }
+        if (!zygiskBusy.compareAndSet(false, true)) return
+        _state.update {
+            it.copy(modules = it.modules.copy(zygisk = it.modules.zygisk.copy(busy = true, error = null)))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val ksud = _state.value.modules.ksudPath ?: resolveKsudPath()
+                if (ksud == null) {
+                    _state.update { it.copy(toast = "未检测到 ksud") }
+                    return@launch
+                }
+                appendLog("▶ [Zygisk] ksud zygisk switch $target", LogLevel.COMMAND)
+                val res = execSu(KsuModuleManager.zygiskSwitchCmd(ksud, target), 35_000L)
+                val combined = listOf(res.stdout.trim(), res.stderr.trim()).filter { it.isNotBlank() }.joinToString("\n")
+                combined.lineSequence().take(12).forEach { line ->
+                    appendLog("[Zygisk] $line", classify(line))
+                }
+                if (res.exitCode == 0 && !res.timedOut) {
+                    val msg = "已切换 Zygisk 实现为「$displayName」"
+                    appendLog("✓ [Zygisk] $msg", LogLevel.SUCCESS)
+                    _state.update { it.copy(toast = msg) }
+                } else {
+                    val detail = combined.ifBlank { if (res.timedOut) "命令超时" else "exit ${res.exitCode}" }
+                    appendLog("✗ [Zygisk] 切换失败：$detail", LogLevel.ERROR)
+                    _state.update {
+                        it.copy(
+                            modules = it.modules.copy(zygisk = it.modules.zygisk.copy(error = detail.take(160))),
+                            toast = "切换失败：${detail.take(80)}",
+                        )
+                    }
+                }
+            } finally {
+                zygiskBusy.set(false)
+                _state.update {
+                    it.copy(modules = it.modules.copy(zygisk = it.modules.zygisk.copy(busy = false)))
+                }
+                refreshModules()
+            }
+        }
+    }
+
+    /** 修改内置 Zygisk（NyaZygisk `config.prop`）配置项，如 `custom_linker`、`plt_engine` */
+    fun setBuiltinZygiskConfig(key: String, value: String) {
+        if (!_state.value.root.available) {
+            _state.update { it.copy(toast = "需要 Root 权限") }
+            return
+        }
+        if (!zygiskBusy.compareAndSet(false, true)) return
+        _state.update {
+            it.copy(modules = it.modules.copy(zygisk = it.modules.zygisk.copy(busy = true, error = null)))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val ksud = _state.value.modules.ksudPath ?: resolveKsudPath()
+                if (ksud == null) {
+                    _state.update { it.copy(toast = "未检测到 ksud") }
+                    return@launch
+                }
+                appendLog("▶ [Zygisk] ksud zygisk config set $key $value", LogLevel.COMMAND)
+                val res = execSu(KsuModuleManager.zygiskConfigSetCmd(ksud, key, value), 15_000L)
+                val combined = listOf(res.stdout.trim(), res.stderr.trim()).filter { it.isNotBlank() }.joinToString("\n")
+                if (res.exitCode == 0 && !res.timedOut) {
+                    val msg = "已保存 $key = $value，点「重载」后生效"
+                    appendLog("✓ [Zygisk] $msg", LogLevel.SUCCESS)
+                    _state.update { it.copy(toast = msg) }
+                } else {
+                    val detail = combined.ifBlank { if (res.timedOut) "命令超时" else "exit ${res.exitCode}" }
+                    appendLog("✗ [Zygisk] 修改配置失败：$detail", LogLevel.ERROR)
+                    _state.update {
+                        it.copy(
+                            modules = it.modules.copy(zygisk = it.modules.zygisk.copy(error = detail.take(160))),
+                            toast = "设置失败：${detail.take(80)}",
+                        )
+                    }
+                }
+            } finally {
+                zygiskBusy.set(false)
+                _state.update {
+                    it.copy(modules = it.modules.copy(zygisk = it.modules.zygisk.copy(busy = false)))
+                }
+                refreshModules()
+            }
+        }
     }
 
     /** 调用 `ksud soft-reboot` 软重启用户空间，使模块变更生效同时保留临时 Root */

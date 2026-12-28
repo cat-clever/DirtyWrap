@@ -1024,6 +1024,10 @@ fun DirtyWrapApp(vm: MainViewModel) {
                             scope.launch { snackbarHostState.showSnackbar("无法打开模块 WebUI", duration = SnackbarDuration.Short) }
                         }
                     },
+                    onToggleBuiltinZygisk = { enabled -> vm.setBuiltinZygiskEnabled(enabled) },
+                    onRearmZygisk = { vm.rearmBuiltinZygisk() },
+                    onSwitchZygiskProvider = { target, label -> vm.switchZygiskProvider(target, label) },
+                    onSetZygiskConfig = { key, value -> vm.setBuiltinZygiskConfig(key, value) },
                     onDismissOp = { vm.dismissModuleOp() },
                     onSoftReboot = { vm.softRebootForModules() },
                 )
