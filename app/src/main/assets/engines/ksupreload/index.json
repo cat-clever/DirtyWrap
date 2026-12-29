@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "source": "woshimaniubi8/CVE-2026-43499-root-KernelSU",
+  "note": "preload.so built with ksud stub; App pre-stages the unified jniLibs/arm64-v8a/libdwksud.so and reuses it via KSUD_DST + KSUD_SKIP_WRITE=1; only targets with a known exact fingerprint are shipped",
+  "targets": [
+    {
+      "target": "caiman-CP2A.260605.012",
+      "variant": "p9_cp2a_260605_012_truephone",
+      "fingerprint": "google/caiman/caiman:17/CP2A.260605.012/15430684:user/release-keys",
+      "device": "caiman",
+      "lib": "libdwksup_caiman_CP2A_260605_012.so",
+      "size": 152608
+    },
+    {
+      "target": "caiman-CP2A.260605.012.C1",
+      "variant": "p9_cp2a_260605_012_truephone",
+      "fingerprint": "google/caiman/caiman:17/CP2A.260605.012.C1/15517136:user/release-keys",
+      "device": "caiman",
+      "lib": "libdwksup_caiman_CP2A_260605_012_C1.so",
+      "size": 153248
+    },
+    {
+      "target": "comet-CP2A.260605.012",
+      "variant": "p9_cp2a_260605_012_truephone",
+      "fingerprint": "google/comet/comet:17/CP2A.260605.012/15430684:user/release-keys",
+      "device": "comet",
+      "lib": "libdwksup_comet_CP2A_260605_012.so",
+      "size": 152608
+    },
+    {
+      "target": "comet-CP2A.260605.012.C1",
+      "variant": "p9_cp2a_260605_012_truephone",
+      "fingerprint": "google/comet/comet:17/CP2A.260605.012.C1/15517136:user/release-keys",
+      "device": "comet",
+      "lib": "libdwksup_comet_CP2A_260605_012_C1.so",
+      "size": 152608
+    },
+    {
+      "target": "komodo-CP2A.260605.012",
+      "variant": "p9_cp2a_260605_012_truephone",
+      "fingerprint": "google/komodo/komodo:17/CP2A.260605.012/15430684:user/release-keys",
+      "device": "komodo",
+      "lib": "libdwksup_komodo_CP2A_260605_012.so",
+      "size": 153248
+    },
+    {
+      "target": "komodo-CP2A.260605.012.C1",
+      "variant": "p9_cp2a_260605_012_truephone",
+      "fingerprint": "google/komodo/komodo:17/CP2A.260605.012.C1/15517136:user/release-keys",
+      "device": "komodo",
+      "lib": "libdwksup_komodo_CP2A_260605_012_C1.so",
+      "size": 152608
+    },
+    {
+      "target": "tegu-CP2A.260605.012",
+      "variant": "p9_cp2a_260605_012_truephone",
+      "fingerprint": "google/tegu/tegu:17/CP2A.260605.012/15430684:user/release-keys",
+      "device": "tegu",
+      "lib": "libdwksup_tegu_CP2A_260605_012.so",
+      "size": 153248
+    },
+    {
+      "target": "tokay-CP2A.260605.012",
+      "variant": "p9_cp2a_260605_012_truephone",
+      "fingerprint": "google/tokay/tokay:17/CP2A.260605.012/15430684:user/release-keys",
+      "device": "tokay",
+      "lib": "libdwksup_tokay_CP2A_260605_012.so",
+      "size": 152608
+    },
+    {
+      "target": "tokay-CP2A.260605.012.C1",
+      "variant": "p9_cp2a_260605_012_truephone",
+      "fingerprint": "google/tokay/tokay:17/CP2A.260605.012.C1/15517136:user/release-keys",
+      "device": "tokay",
+      "lib": "libdwksup_tokay_CP2A_260605_012_C1.so",
+      "size": 152608
+    }
+  ]
+}

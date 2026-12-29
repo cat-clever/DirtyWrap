@@ -249,6 +249,8 @@ data class RestoreDialogState(
     val stage0Orphan: Boolean = false,
     /** UHIDRoot 在本次开机写下了 PARKED 护栏（内核可能仍有驻留 anchor/holder），需重启清理 */
     val uhidParked: Boolean = false,
+    /** KernelSU Preload（CVE-2026-43499）在本次开机尝试过触发（失败尝试可能残留污染内核状态，同一开机禁止再次触发） */
+    val ksupAttempted: Boolean = false,
     /** 当前是否具备自动下发重启指令的通道（Shell 通道或本机 su）；离线命中本地 PARKED 时为 false，提示手动重启 */
     val canAutoReboot: Boolean = true,
     val uncertain: Boolean = false,

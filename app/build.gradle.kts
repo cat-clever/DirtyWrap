@@ -269,8 +269,8 @@ android {
         applicationId = "com.dirtywrap.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.0.7"
+        versionCode = 9
+        versionName = "1.0.8"
 
         buildConfigField("String", "DWROOT_SHA256", "\"$dwrootExpectedSha256\"")
 
@@ -323,12 +323,13 @@ android {
             useLegacyPackaging = true
             // 防止安装有匹配 NDK 的构建环境（含 CI）对可执行载荷执行 llvm-strip：
             // libdwroot.so 运行前会校验 BuildConfig.DWROOT_SHA256，libdwksud.so 需与内嵌 ksud 逐字节一致，
-            // 三个新增引擎二进制（含静态 ET_EXEC 与自定义段）也保持原样，避免本地与 CI 产物漂移或损坏。
+            // 四个新增引擎二进制（含静态 ET_EXEC 与自定义段）也保持原样，避免本地与 CI 产物漂移或损坏。
             keepDebugSymbols += "**/libdwroot.so"
             keepDebugSymbols += "**/libdwksud.so"
             keepDebugSymbols += "**/libdwuhid.so"
             keepDebugSymbols += "**/libdwchillet.so"
             keepDebugSymbols += "**/libdwlspriv.so"
+            keepDebugSymbols += "**/libdwksup_*.so"
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"

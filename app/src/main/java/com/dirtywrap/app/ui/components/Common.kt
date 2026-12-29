@@ -33,6 +33,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -186,6 +187,7 @@ fun PillButton(
             style = MaterialTheme.typography.labelLarge,
             color = if (enabled) contentColor else contentColor.copy(alpha = 0.6f),
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

@@ -876,9 +876,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         // Root 生效后即使 Shizuku/Shevery 已断开，也应能打开恢复流程并通过本机 su 重启手机；
-        // 离线但本地外部目录已存在 UHIDRoot PARKED 文件时也允许打开弹层提示用户手动重启。
+        // 离线但本地外部目录已存在 UHIDRoot PARKED / KernelSU Preload 尝试护栏文件时也允许打开弹层提示用户手动重启。
         val hasLocalPark = AcquireEngineRunner.hasLocalUhidParkFile(getApplication())
-        if (!s.shell.ready && !backend.ready() && !s.root.available && !localSu.ready() && !hasLocalPark) {
+        val hasLocalKsupGuard = AcquireEngineRunner.hasLocalKsupGuardFile(getApplication())
+        if (!s.shell.ready && !backend.ready() && !s.root.available && !localSu.ready() && !hasLocalPark && !hasLocalKsupGuard) {
             _state.update { it.copy(toast = "恢复需要先连接 Shell 通道：请启动并授权 Shevery / Shizuku") }
             return
         }
@@ -914,19 +915,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (!_state.value.restoreCheck.visible) return@launch
 
+            val ksupVerdict = withTimeoutOrNull(12_000L) {
+                AcquireEngineRunner.checkKsupGuardState(getApplication(), backend, shellReady)
+            }
+            if (!_state.value.restoreCheck.visible) return@launch
+
             val rebootNeeded = rootStatus?.available == true
             val uhidParked = !rebootNeeded && parkVerdict == AcquireEngineRunner.ParkVerdict.BLOCKED_PARKED
+            val ksupAttempted = !rebootNeeded && ksupVerdict == AcquireEngineRunner.KsupGuardVerdict.BLOCKED_ATTEMPTED
             val uncertain = when {
                 rootStatus == null -> true
-                rebootNeeded || uhidParked -> false
+                rebootNeeded || uhidParked || ksupAttempted -> false
                 // 未获取到 Root 且无 Shell 通道时，无法检测 /data/local/tmp/dwroot 与 uid 2000 侧 Root，
                 // 必须判为无法判断，避免误报「系统已是干净状态」。
                 !shellReady -> true
                 parkVerdict == null || parkVerdict == AcquireEngineRunner.ParkVerdict.BLOCKED_CHECK_ERROR -> true
+                ksupVerdict == null || ksupVerdict == AcquireEngineRunner.KsupGuardVerdict.BLOCKED_CHECK_ERROR -> true
                 else -> dep == null || dep.error != null
             }
             val runtimePresent = !uncertain && shellReady && dep?.runtimePresent == true
-            val stage0Orphan = !uncertain && !rebootNeeded && !uhidParked && shellReady && dep?.stage0Orphan == true
+            val stage0Orphan = !uncertain && !rebootNeeded && !uhidParked && !ksupAttempted && shellReady && dep?.stage0Orphan == true
             val canAutoReboot = shellReady || rebootNeeded || localSu.ready()
             _state.update { st ->
                 if (!st.restoreCheck.visible) st else st.copy(
@@ -937,6 +945,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         runtimePresent = runtimePresent,
                         stage0Orphan = stage0Orphan,
                         uhidParked = uhidParked,
+                        ksupAttempted = ksupAttempted,
                         canAutoReboot = canAutoReboot,
                     ),
                 )
@@ -1608,6 +1617,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val hint = when (engine) {
                 AcquireEngine.UHIDROOT ->
                     "ℹ 请查看上方日志。UHIDRoot 本次开机可能已写入 PARKED 护栏，请重启手机后再试，或切换其他取 Root 引擎。"
+                AcquireEngine.KSUPRELOAD ->
+                    "ℹ 请查看上方日志。KernelSU Preload 本次开机已记录尝试（失败可能残留污染内核状态，禁止同开机重复触发），请重启手机后再试，或切换其他取 Root 引擎。"
                 AcquireEngine.BUILTIN ->
                     "ℹ 请查看上方日志。保持手机解锁后可再点一次「一键提权」重试。"
                 else ->

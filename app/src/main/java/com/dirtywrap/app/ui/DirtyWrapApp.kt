@@ -178,6 +178,7 @@ private fun FloatingNavBar(current: DwTab, onSelect: (DwTab) -> Unit) {
 private fun ConfirmFullSheet(
     hasRootBefore: Boolean,
     serviceIsRoot: Boolean,
+    rootAvailable: Boolean,
     engine: AcquireEngine,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
@@ -185,6 +186,9 @@ private fun ConfirmFullSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     val status = LocalStatusColors.current
+    // 运行通道本身已是 root 且选了 KernelSU Preload 时，引擎会在准备阶段直接拒绝（避免无意义地触发内核利用），
+    // 这里直接禁用「开始提权」，避免用户点了才报错。
+    val ksupBlockedByRoot = serviceIsRoot && engine == AcquireEngine.KSUPRELOAD
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -224,7 +228,13 @@ private fun ConfirmFullSheet(
                     SheetBullet("兼容", "如果标准方案在本机不适用，会自动切换到备用方案继续，全程不需要你手动处理。")
                     SheetBullet("完成", "自动加载内核模块、确认 Root 权限，并打开 Root 命令行。提权只在本次开机有效，重启后自动恢复。")
                 } else {
-                    SheetBullet("引擎", "使用「${engine.label}」引擎：按本机内核挑选随包内置的配置档与二进制，经 Shell 通道暂存后运行。")
+                    SheetBullet(
+                        "引擎",
+                        if (engine == AcquireEngine.KSUPRELOAD)
+                            "使用「${engine.label}」引擎：按本机 ro.build.fingerprint 精确匹配随包预编译的目标库（仅内置已知指纹的机型，不按设备代号盲跑），经 Shell 通道暂存后以 LD_PRELOAD 触发 KernelSU late-load；同一开机仅可尝试一次，失败后需重启手机再试。"
+                        else
+                            "使用「${engine.label}」引擎：按本机内核挑选随包内置的配置档与二进制，经 Shell 通道暂存后运行。",
+                    )
                     SheetBullet("注意", "该引擎不会自动切换到其他方案；失败时请查看日志，或回到控制台切换引擎 / 改回 DirtyWrap 内置重试。")
                     SheetBullet("完成", "成功后自动确认 Root 权限，并打开 Root 命令行。提权只在本次开机有效，重启后自动恢复。")
                 }
@@ -248,6 +258,11 @@ private fun ConfirmFullSheet(
                                 "运行通道已经是 Root 身份：会自动跳过第一步，直接完成剩余提权，然后为你打开 Root shell。"
                             AcquireEngine.LSPRIVILEGE ->
                                 "运行通道已经是 Root 身份：LSPrivilege 检测到当前已是 uid 0 时会跳过利用并直接退出（exit 2）；若系统尚未加载 KernelSU / su，请先改用 DirtyWrap 内置或其它引擎。"
+                            AcquireEngine.KSUPRELOAD ->
+                                if (rootAvailable)
+                                    "运行通道已经是 Root 身份：KernelSU Preload 只在非 Root 的 Shell 通道（uid 2000）下触发内核利用，检测到 Shell 已是 uid 0 会直接拒绝启动，以免造成无意义的内核风险；请直接使用现有 Root shell，或改用 DirtyWrap 内置等引擎。"
+                                else
+                                    "运行通道已经是 Root 身份：KernelSU Preload 只在非 Root 的 Shell 通道（uid 2000）下触发内核利用，检测到 Shell 已是 uid 0 会直接拒绝启动，以免造成无意义的内核风险；当前未检测到可用的 Root shell，请关闭本弹层后改用 DirtyWrap 内置或其它引擎。"
                             else ->
                                 "运行通道已经是 Root 身份：将直接使用「${engine.label}」引擎执行提权，然后为你打开 Root shell。"
                         },
@@ -278,7 +293,7 @@ private fun ConfirmFullSheet(
                     height = 52.dp,
                 )
                 PillButton(
-                    text = "开始提权",
+                    text = if (ksupBlockedByRoot) "请切换其他引擎" else "开始提权",
                     icon = Icons.Rounded.Bolt,
                     onClick = {
                         scope.launch {
@@ -287,6 +302,7 @@ private fun ConfirmFullSheet(
                         }
                     },
                     modifier = Modifier.weight(1.4f),
+                    enabled = !ksupBlockedByRoot,
                     container = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary,
                     height = 52.dp,
@@ -336,6 +352,7 @@ private fun RestoreSheet(
         check.uncertain -> status.warn
         check.rebootNeeded -> status.warn
         check.uhidParked -> status.warn
+        check.ksupAttempted -> status.warn
         check.stage0Orphan -> status.warn
         check.runtimePresent -> status.info
         else -> status.ok
@@ -345,6 +362,7 @@ private fun RestoreSheet(
         check.uncertain -> "检测未完成，暂时无法判断是否需要重启"
         check.rebootNeeded -> "检测到 Root 权限仍然有效"
         check.uhidParked -> "检测到 UHIDRoot PARKED 护栏标记"
+        check.ksupAttempted -> "检测到 KernelSU Preload 本次开机尝试记录"
         check.stage0Orphan -> "检测到标准方案通道残留，但缺少有效快照"
         check.runtimePresent -> "检测到标准方案的 iptables 快照残留"
         else -> "未检测到 Root 或残留状态"
@@ -386,7 +404,7 @@ private fun RestoreSheet(
                             color = accent,
                             strokeWidth = 2.dp,
                         )
-                        check.rebootNeeded || check.uhidParked || check.stage0Orphan -> Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = accent, modifier = Modifier.size(24.dp))
+                        check.rebootNeeded || check.uhidParked || check.ksupAttempted || check.stage0Orphan -> Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = accent, modifier = Modifier.size(24.dp))
                         check.uncertain -> Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = accent, modifier = Modifier.size(24.dp))
                         check.runtimePresent -> Icon(Icons.Rounded.Restore, contentDescription = null, tint = accent, modifier = Modifier.size(24.dp))
                         else -> Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = accent, modifier = Modifier.size(24.dp))
@@ -456,6 +474,30 @@ private fun RestoreSheet(
                                 "同一次开机内再次运行 UHIDRoot 会被护栏拒绝。重启手机后系统会恢复原状，护栏标记也会自动失效。"
                             } else {
                                 "同一次开机内再次运行 UHIDRoot 会被护栏拒绝。当前未连接 Shell 通道且无 Root，无法自动重启；请长按电源键手动重启手机，重启后护栏标记会自动失效。"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = scheme.onSurfaceVariant,
+                        )
+                        if (check.ksupAttempted) {
+                            Text(
+                                "另外，检测到本次开机曾尝试运行 KernelSU Preload；该引擎在同一次开机内同样禁止再次触发，重启后一并清除。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = scheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    check.ksupAttempted -> {
+                        Text("建议重启手机以恢复内核状态", style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
+                        Text(
+                            "当前没有检测到 Root，但检测到本应用在本次开机曾尝试触发 KernelSU Preload（CVE-2026-43499）。该引擎说明指出：一次失败尝试可能在内核状态中留下驻留对象/污染，同一次开机内再次触发可能引发内核崩溃。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = scheme.onSurfaceVariant,
+                        )
+                        Text(
+                            if (check.canAutoReboot) {
+                                "为避免误操作，本次不提供 restore；同一次开机内该引擎同样禁止再次触发。请重启手机后再试，重启后尝试记录会自动清除。"
+                            } else {
+                                "为避免误操作，本次不提供 restore；同一次开机内该引擎同样禁止再次触发。当前未连接 Shell 通道且无 Root，无法自动重启；请长按电源键手动重启手机，重启后尝试记录会自动清除。"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = scheme.onSurfaceVariant,
@@ -591,7 +633,7 @@ private fun RestoreSheet(
                         )
                     }
                 }
-                check.uhidParked && !check.canAutoReboot -> {
+                (check.uhidParked || check.ksupAttempted) && !check.canAutoReboot -> {
                     PillButton(
                         text = "知道了（请手动重启）",
                         onClick = { hideThen(onDismiss) },
@@ -601,7 +643,7 @@ private fun RestoreSheet(
                         height = 52.dp,
                     )
                 }
-                check.uhidParked || check.stage0Orphan -> {
+                check.uhidParked || check.ksupAttempted || check.stage0Orphan -> {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                         PillButton(
                             text = "取消",
@@ -757,6 +799,14 @@ private fun RebootConfirmContent(
                 Spacer(Modifier.height(6.dp))
                 Text(
                     "重启后本次开机的 UHIDRoot PARKED 护栏与驻留状态会一并清除。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                )
+            }
+            if (check.ksupAttempted) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "重启后会清除本次开机的 KernelSU Preload 尝试记录，并重置内核内存中的残留污染状态。",
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant,
                 )
@@ -1139,6 +1189,7 @@ fun DirtyWrapApp(vm: MainViewModel) {
                 state.chain.permissive ||
                 state.device.selinuxEnforcing == false,
             serviceIsRoot = state.shell.uid == 0,
+            rootAvailable = state.root.available,
             engine = state.acquireEngine,
             onDismiss = { showConfirm = false },
             onConfirm = {
